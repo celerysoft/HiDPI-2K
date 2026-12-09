@@ -60,6 +60,16 @@ enum ColorSyncHygiene {
         return (attrs?[.immutable] as? NSNumber)?.boolValue ?? false
     }
 
+    /// 目录里已设置 uchg 的 `.icc` 数量。为 0 时菜单不必提供解锁项。
+    static func lockedProfileCount() -> Int {
+        guard let items = try? FileManager.default.contentsOfDirectory(atPath: profilesDir.path) else {
+            return 0
+        }
+        return items.filter { $0.hasSuffix(nameSuffix) }
+            .filter { isImmutable(profilesDir.appendingPathComponent($0).path) }
+            .count
+    }
+
     /// 用管理员权限把全部 `.icc` 设为 uchg，并重启 ColorSync 服务。
     ///
     /// 锁定的代价是「之后一切写入都被拒绝」，包括硬件校色产生的更新 ——
@@ -71,22 +81,47 @@ enum ColorSyncHygiene {
         do shell script "/usr/bin/chflags uchg /Library/ColorSync/Profiles/Displays/*.icc 2>/dev/null; /usr/bin/killall -9 colorsyncd colorsync.displayservices colorsync.useragent 2>/dev/null; /bin/echo ok" with administrator privileges with prompt "锁定色彩描述文件，阻止 ColorSync 反复重建"
         """
 
+        runAdmin(script: script, remaining: unlockedProfileCount, completion: completion)
+    }
+
+    /// 用管理员权限把全部 `.icc` 的 uchg 解掉。
+    ///
+    /// 解锁之后系统会重新开始重建这些文件，`colorsync.useragent` 也会被 fsevents 重新拉起。
+    /// 这是硬件校色与「想恢复到系统默认行为」时必须付出的代价，菜单里要写明。
+    ///
+    /// - Parameter completion: 主线程回调，参数为仍处于锁定状态的文件数与错误信息（成功为 nil）
+    static func unlockAll(completion: @escaping (_ remaining: Int, _ error: String?) -> Void) {
+        let script = """
+        do shell script "/usr/bin/chflags nouchg /Library/ColorSync/Profiles/Displays/*.icc 2>/dev/null; /usr/bin/killall -9 colorsyncd colorsync.displayservices colorsync.useragent 2>/dev/null; /bin/echo ok" with administrator privileges with prompt "解除色彩描述文件锁定"
+        """
+
+        runAdmin(script: script, remaining: lockedProfileCount, completion: completion)
+    }
+
+    /// 执行一段需要管理员权限的脚本，并在服务重启后回报剩余数量。
+    ///
+    /// ColorSync 服务被 kill 之后要过一小会儿才能读回真实状态，这里等 1.2 秒再统计，
+    /// 否则会把「还没来得及更新」误报成没成功。
+    private static func runAdmin(script: String,
+                                 remaining: @escaping () -> Int,
+                                 completion: @escaping (Int, String?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
             var errorInfo: NSDictionary?
             let result = NSAppleScript(source: script)?.executeAndReturnError(&errorInfo)
 
-            let remaining = unlockedProfileCount()
+            Thread.sleep(forTimeInterval: 1.2)
+            let count = remaining()
 
             DispatchQueue.main.async {
                 if let errorInfo {
                     let message = (errorInfo[NSAppleScript.errorMessage] as? String)
                         ?? (errorInfo[NSAppleScript.errorBriefMessage] as? String)
                         ?? "未知错误"
-                    completion(remaining, message)
+                    completion(count, message)
                 } else if result?.stringValue == "ok" {
-                    completion(remaining, nil)
+                    completion(count, nil)
                 } else {
-                    completion(remaining, "锁定未完成（可能已取消授权）")
+                    completion(count, "操作未完成（可能已取消授权）")
                 }
             }
         }
