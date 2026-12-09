@@ -152,6 +152,8 @@ BREAKING CHANGE: 升级后首次启动会重新分配一次显示器 UUID，
 │       ├── help.html                # 说明页，面向软件使用者
 │       └── AppIcon.icns
 ├── src/hidpi4k.m                    # CLI 版守护进程，已废弃，仅留档
+├── tools/
+│   └── colorsync-registry-purge.sh   # 开发期清理 ColorSync 设备注册表缓存
 ├── install.sh / uninstall.sh        # CLI 版安装卸载脚本，install.sh 已废弃
 └── README.md
 ```
@@ -219,10 +221,12 @@ WindowServer 每遇到一个未出现过的身份，执行两项操作：
 1. 启用之前记录一份原生布局：用 `CGMainDisplayID()` 找到当前主屏对应的物理屏身份，按各屏横坐标排出从左到右的顺序。只有「一块屏都没在跑虚拟屏」时才记录，否则桌面已经被重排过，记录的是坏布局。
 2. 镜像建立之后，用一次 `CGBeginDisplayConfiguration` 把主屏那块屏放到原点，其余按记录的顺序依次向右排，再 `CGCompleteDisplayConfiguration`。
 
-两条实现约束：
+实现约束：
 
 - 只给镜像集合的主屏设置原点，从属屏跟着主屏走，单独设会失败。
 - 不能只凭 `CGDisplayMirrorsDisplay` 判断谁是从属屏。镜像刚建立或刚拆除的一小段时间里，从属关系还没反映到查询结果上，物理屏会短暂报 `mirror=0`，被误当成独立屏摆一次，原点就落到从属屏身上。改用「该屏所属单元是否处于 HiDPI」判断，这个状态由应用自己掌握，没有延迟。
+- 虚拟屏的原点必须与镜像在同一个 `CGBeginDisplayConfiguration` 事务里提交。分两次提交时，后落地的那次镜像会让 WindowServer 把虚拟屏挪回原点 `(0,0)` 并抢走主屏，桌面整体左右跳一次，等下一次排布才摆回来 —— 用户看到的就是「所有屏都已经是 HiDPI 了，主屏还要往右跳一下再回来」。同一事务里提交，中途不存在「新屏占着原点」的状态。
+- 排布必须等所有单元落定（镜像关系已建立）后再执行。逐块启用时第一块建完屏就排一次，第二块的镜像随后落地会把桌面再重算一次，等于白排。等待设 2 秒超时兜底，镜像失败时不能因此永不排布。
 
 排布结果与目标一致时直接返回，不重复应用配置：每次重排都会触发一轮显示配置回调，无谓地动一次就是给自愈流程添噪音。
 
@@ -278,6 +282,7 @@ display 1 px=3840x2160 pt=1920x1080 mirror=5 asleep=0
 - 「虚拟屏刷新率必须低于物理屏」的说法不成立。实测声明 144 Hz 后，镜像关系下物理屏与虚拟屏均报告 144.00 Hz。早期版本据此只声明 60 与 120 两档并写入文档，该限制来自代码选择而非硬件能力。
 - HiDPI 模式仅按模式表中的最高档位生成，且不出现在 `CGDisplayCopyAllDisplayModes` 的结果中，只能通过 `CGDisplayCopyDisplayMode` 读取当前生效的模式。因此切换至 90 Hz 的 HiDPI 时，模式表中的 3840 × 2160 只能保留 90 Hz 一档。同时写入 144、120、90、60 全部档位时只会得到最高档的 HiDPI，其余档位退化为 1:1，切换后缩放丢失，界面缩小到 4K 尺寸。
 - 切换档位不能销毁重建，也不能通过 `CGConfigureDisplayWithDisplayMode` 完成，因为该接口枚举不到 HiDPI 模式，无法选中目标模式。实测销毁后在同一进程内重建必然失败，切换身份槽位也只有前两次成功。唯一可行的方式是对同一个 `CGVirtualDisplay` 对象重新调用 `applySettings`，可无限次来回切换，displayID 不变，HiDPI 保持，不产生新的 UUID 与 ICC。
+- 切换一块屏的刷新率会让 WindowServer 重算全部镜像从属：另一块屏的物理屏会退回它自己记录的小模式。实测切换 S2721DGF 到 120 Hz 后，U2515H 退到 800 × 600 @ 75 Hz，面板把画面自己放大，重连镜像才能恢复。改档后必须重连其余屏的镜像；探活也把「从属屏像素尺寸不等于虚拟屏」判为 `mirrorBroken`，作为事件漏掉时的一层自愈。
 - 档位按屏独立保存。从未选择过的屏取物理屏当前刷新率向下取最近档位，取不到时用 60 Hz；不能把同一档位套到所有屏上，60 Hz 面板声明 144 Hz 会被系统拒绝或降级。
 - 可选档位必须按面板上限裁剪：取该屏**原生分辨率**那一组模式里的最高刷新率，菜单只列出不超过它的档位。不能取全部模式的最大值 —— 实测 U2515H 的 75 Hz 只存在于 800 × 600、1024 × 768、1280 × 1024 这些尺寸上，2560 × 1440 只有 60 Hz，按最大值裁剪会列出选了也用不了的档位。原生像素尺寸在物理屏尚未镜像时记录（`Preferences.nativeSize`），镜像之后它报告的模式属于虚拟屏。存储的档位若超过上限，读取时夹到上限并在有原生尺寸记录时改写回偏好。
 
@@ -295,25 +300,27 @@ ad-hoc 签名变化后登录项失效，但 `SMAppService.mainApp.status` 仍返
 
 深度卸载不能删除自身。App 退出后由临时 bash 脚本等待 PID 消失，再执行 `rm -rf`。
 
-`/Library/ColorSync/Profiles/Displays` 里的 ICC 可能带 `uchg` 标记，`find -delete` 删不掉，脚本必须先 `chflags nouchg` 再删除。否则卸载会提示成功，文件仍然存在。
+早期版本冻结过的 ICC 带 `uchg` 标记，`find -delete` 删不掉，脚本必须先 `chflags nouchg` 再删除。否则卸载会提示成功，文件仍然存在。
 
 ### 双外接屏的 ColorSync 写盘循环
 
-本机（Mac mini，两块外接 2560 × 1440）接双屏时，`colorsyncd` 每 5.05 秒重建一次设备描述文件。重建产物不幂等（ICC 头部的时间戳每轮刷新），写盘触发 fsevents，`colorsync.useragent` 被反复唤醒，两个进程合计占满约一个核心；活动监视器与系统设置的显示器页会卡死。调研记录见 `local/2026-12-09-colorsync-loop`，不纳入版本管理。
+本机（Mac mini，两块外接 2560 × 1440）接双屏时曾出现 `colorsyncd` 每 5.05 秒重建一次设备描述文件。重建产物不幂等（ICC 头部的时间戳每轮刷新），写盘触发 fsevents，`colorsync.useragent` 被反复唤醒，两个进程合计占满约一个核心；活动监视器与系统设置的显示器页会卡死。调研记录见 `local/2026-12-09-colorsync-loop`，不纳入版本管理。
 
-把 `/Library/ColorSync/Profiles/Displays/*.icc` 设为 `uchg` 可以止住这条链：`colorsyncd` 的重建是 unlink 加 create，文件存在且带 `uchg` 时 unlink 被拒，写不进去，fsevents 不再触发。节拍本身仍在，但每次节拍的开销归零。
+根因在 `/Library/Caches/ColorSync/com.apple.colorsync.devices`：每个 XPC 显示信息请求都要把这份二进制 plist 整份重新解析。当时注册表里累积了 148 个设备条目（在线设备只有 2 个，其余是旧版本反复更换虚拟屏身份留下的幽灵条目），文件 329,522 字节，采样热点落在 `__CFBinaryPlistCreateObjectFiltered`。删除缓存并重启三个 ColorSync 进程后，条目回落为 2 个、文件 2,374 字节，XPC 请求从 727 次/分降到 1 次/分，两个进程 CPU 归零，自定义描述文件的指派保留。
 
-菜单因此提供「锁定 N 个未冻结的色彩描述文件…」，通过 `NSAppleScript` 申请管理员授权执行 `chflags uchg` 并重启 ColorSync 服务。这一项只在存在未冻结文件时显示。
+早期版本用 `chflags uchg` 冻结 `/Library/ColorSync/Profiles/Displays/*.icc` 压住这条链，菜单提供对应的锁定与解锁项。实测那只是把写入挡在门外：全部解锁后请求率不变（181 → 183 次/15 秒），CPU 反而更差。注册表瘦身后冻结已无必要，两项与相关代码均已移除。
 
-锁定的动作要放在确认之后：点击先弹原理与代价说明，用户确认才进入管理员授权。直接弹密码框会让用户不知道自己在授权什么。菜单项右侧用 `NSMenuItemBadge` 加问号徽标，提示这一项有说明。
+现行做法是虚拟屏身份稳定复用（见「显示器身份必须稳定」），不再产生新的 UUID 与设备条目。实测连续五轮「全部切回原生 → 全部启用 HiDPI」（共十次切换），`com.apple.colorsync.devices` 大小、ICC 数量与 `UsedUUIDs` 条数均无变化，因此**不提供**应用内的注册表清理入口。
 
-另一个方向是「解除 N 个色彩描述文件的冻结…」（`chflags nouchg`），只在存在已冻结文件时显示。两者互为逆操作，都必须提供 —— 只给锁定不给解锁，用户做硬件校色时会发现写不进去却找不到原因。
+开发期反复启停 App 之后如果发现 ColorSync 进程异常占用，先确认注册表条目数，必要时执行：
 
-深度卸载会先解除目录下全部 `*.icc` 的冻结标记，再删除本 App 生成的 `HiDPI *.icc`。解冻范围不限于自己的文件：菜单里的锁定锁的是全部描述文件，卸载只解一部分会留下别人被冻结的文件。解冻后 ColorSync 循环会重新开始，这是系统层面的问题。
+```bash
+./tools/colorsync-registry-purge.sh
+```
 
-两项必须写进使用方须知：锁定会阻止之后的一切写入，包括硬件校色产生的更新，校色前要手动 `chflags nouchg` 解锁；新建虚拟屏身份会注册一份新的、未锁定的 ICC，循环可能复发，需要再锁一次。
+脚本打印条目数与文件大小，条目超过 8 条时备份到 `/tmp`、删除缓存并重启 ColorSync 服务。缓存由系统自动重建。
 
-`uchg` 标记存在 inode 上，重启后保留。已知副作用：重启后自定义颜色描述文件的指派可能不落地，`ColorSyncDeviceCopyDeviceInfo` 仍记着指派，`CGDisplayCopyColorSpace` 却回退到 sRGB，重新指派一次即恢复，且不触发循环。
+诊断时注意 `ps -o %cpu` 是进程生命周期平均值，刚重启会误报，必须用 `top -l 2` 或 CPU 时间增量判断。
 
 ### 依赖 WindowServer 连接
 
@@ -369,9 +376,12 @@ top -l 2 -o cpu -n 10 -stats pid,command,cpu    # colorsync.useragent 应接近 
 
 ```bash
 ls -lO /Library/ColorSync/Profiles/Displays | grep HiDPI    # 累积的 ICC 与 uchg 标记
+ls -l /Library/Caches/ColorSync/com.apple.colorsync.devices # 正常 2 至 7 KB，百 KB 级说明条目膨胀
 defaults read /Library/Preferences/com.apple.windowserver.displays.plist | grep -c UsedUUIDs
 defaults read local.hidpi4k                                 # 盐值、槽位、按屏偏好
 ```
+
+`UsedUUIDs` 只增不减，条数反映历史累积。修好身份复用之后它不再增长，但历史条目无法回收，删除它们需要改动 WindowServer 自己的偏好文件，不做。
 
 ## 已知限制
 
