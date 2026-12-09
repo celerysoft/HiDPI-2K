@@ -353,13 +353,38 @@ ad-hoc 签名变化后登录项失效，但 `SMAppService.mainApp.status` 仍返
 
 补充观察：`killall colorsyncd colorsync.useragent colorsync.displayservices` 之后进程会立刻重启并回到 59% + 41%，说明存在持续的外部触发源，不是进程内部的累积错误。
 
-剩余待测：
+### 连续互通（Continuity）的嫌疑
 
-1. 拔掉连接在同一台 U2515H 上的另一台旧 Mac。两台主机共接一台显示器时，显示器会反复探测非活动输入，可能产生热插拔抖动。这是目前唯一未排除的外部变量。
-2. 两块屏设为镜像而非扩展桌面，观察循环是否消失。该结果直接决定多屏 HiDPI 方案的可行性，因为本方案走的就是镜像路径。
+`ContinuityCaptureAgent` 每分钟输出约 470 条日志，内容是持续发现「远程显示设备」：
+
+```
+RPRemoteDisplayDevice, AltDSID '…', IDS '…', CC 5,
+SF 0x880382 < BLE Personal DuetSync WiFiP2P Owner ApplePay >
+```
+
+实测同一 Apple ID 下有 **2 个** 这样的设备被发现，`RPRemoteDisplayDevice` 的出现频率约为每 5 秒一次，与 ColorSync 的节拍一致。上层框架为 `com.apple.CMContinuityCapture` 与 `Rapport`，也就是通用控制与 Sidecar 所用的那一套。
+
+同时确认这台 Mac mini 的显示管道只有 `disp0` + `dispext0` + `dispext1`，即**内置 1 路加外接 2 路**，当前两块外接屏已经把两个外接管道占满。若通用控制尝试再挂一块远程显示，将没有可用管道，这与「每 5 秒重试一次」的现象吻合。此解释目前**只是假设，未获证实**。
+
+验证尝试与结果：
+
+| 操作 | 结果 |
+|---|---|
+| `kill -TERM` 该 agent | launchd 立刻重新拉起，ColorSync 无变化 |
+| `launchctl disable gui/<uid>/com.apple.cmio.ContinuityCaptureAgent` | 返回成功，但进程仍被拉起（另有 system 域任务） |
+| `pkill` 配合上述 disable | agent 重启窗口内 CPU 短暂回落到 0.1% / 0.0%，随后三分钟内稳定回到 59% 与 12 次 / 分钟 |
+
+结论：无法通过 CLI 有效验证。要证伪或证实，需要在系统设置里关闭「通用控制」，或临时关闭蓝牙（`bluetoothd` 正在持续做 BLE 扫描，Rapport 的发现依赖它）。注意本机鼠标为蓝牙连接的 Logitech Lift，关闭蓝牙会同时失去鼠标。
+
+### 剩余待测
+
+1. 两块屏设为镜像而非扩展桌面，观察循环是否消失。该结果直接决定多屏 HiDPI 方案的可行性，因为本方案走的就是镜像路径。
+2. 在系统设置中关闭「通用控制」，或在能够接受短暂失去蓝牙鼠标的前提下关闭蓝牙，验证连续互通是否为触发源。
 3. 把 U2515H 改接 USB-C → DP 线，S2721DGF 接内置 HDMI，交换两屏的端口路径。
 
 判定依据统一为 ColorSync 查询频率（正常应为 0 至个位数每分钟）与 `Skip mode` 行数，不看主观卡顿感受。
+
+排查过程中有一项曾经的判断需要更正：早期怀疑「旧 Mac 仍接在同一台显示器上」，但该机器早已拔线，当时的依据来自记忆而非现场证据。`ioreg` 中出现的 `VIA Labs` USB Hub 是显示器内置的集线器，与主机无关。
 
 ### 改造前必须遵守的两条
 
