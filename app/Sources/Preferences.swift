@@ -12,6 +12,7 @@ enum Preferences {
     private static let namePrefix = "displayName."
     private static let mainIdentityKey = "mainDisplayIdentity"
     private static let layoutOrderKey = "layoutOrder"
+    private static let nativeSizePrefix = "nativeSize."
     private static let domainName = "local.hidpi4k"
 
     /// 面板刷新率读不出来时用的保守档位。
@@ -103,6 +104,27 @@ enum Preferences {
     static var layoutOrder: [String] {
         get { store.stringArray(forKey: layoutOrderKey) ?? [] }
         set { store.set(newValue, forKey: layoutOrderKey) }
+    }
+
+    // MARK: - 原生分辨率
+
+    /// 这块屏的原生像素尺寸。
+    ///
+    /// 用来判断「这块面板最高能跑多少刷新率」：很多面板只在降分辨率时提供更高档位，
+    /// 例如 U2515H 在 2560 × 1440 只有 60 Hz，降到 1280 × 1024 才有 75 Hz。
+    /// 菜单只能列出原生分辨率下真实存在的档位，否则会给出选了也没用的选项。
+    ///
+    /// 必须在物理屏尚未镜像时记录：镜像之后它报告的模式是虚拟屏的，读不到自己的原生尺寸。
+    static func nativeSize(for identity: String) -> (width: Int, height: Int)? {
+        let raw = store.string(forKey: nativeSizePrefix + identity) ?? ""
+        let parts = raw.split(separator: "x")
+        guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]),
+              w > 0, h > 0 else { return nil }
+        return (w, h)
+    }
+
+    static func setNativeSize(width: Int, height: Int, for identity: String) {
+        store.set("\(width)x\(height)", forKey: nativeSizePrefix + identity)
     }
 
     // MARK: - 旧版本遗留

@@ -27,6 +27,8 @@ struct DisplaySummary {
     let refreshRate: Double
     /// 选定 / 即将使用的刷新率（没启用虚拟屏时也能读）
     let preferredRefreshRate: Double
+    /// 这块面板在原生分辨率下能跑的最高刷新率。菜单只列出不超过它的档位。
+    let maxRefreshRate: Double
 }
 
 protocol VirtualDisplayControllerDelegate: AnyObject {
@@ -137,7 +139,8 @@ final class VirtualDisplayController: DisplayUnitHost {
                 state: unit?.state ?? .native,
                 refreshRate: unit?.refreshRate ?? 0,
                 preferredRefreshRate: unit?.preferredRefreshRate
-                    ?? resolvedRefreshRate(for: target.displayID, identity: target.identity)
+                    ?? resolvedRefreshRate(for: target.displayID, identity: target.identity),
+                maxRefreshRate: maxRefreshRate(for: target.displayID, identity: target.identity)
             )
         }
     }
@@ -493,6 +496,16 @@ final class VirtualDisplayController: DisplayUnitHost {
         var result: [PhysicalDisplay] = []
         for id in ids where id != kCGNullDirectDisplay && !virtualIDs.contains(id) {
             let identity = Self.identity(of: id)
+            // 尚未镜像时记下原生像素尺寸：镜像之后这块屏报告的模式属于虚拟屏，
+            // 再想读它自己的原生尺寸就读不到了。
+            if CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay {
+                let w = CGDisplayPixelsWide(id), h = CGDisplayPixelsHigh(id)
+                let recorded = Preferences.nativeSize(for: identity)
+                if w > 0, h > 0,
+                   recorded?.width != w || recorded?.height != h {
+                    Preferences.setNativeSize(width: w, height: h, for: identity)
+                }
+            }
             result.append(PhysicalDisplay(
                 displayID: id,
                 identity: identity,
@@ -501,7 +514,18 @@ final class VirtualDisplayController: DisplayUnitHost {
             ))
         }
 
-        if let index = result.firstIndex(where: { $0.displayID == mainID }), index > 0 {
+        // 主屏排在最前。
+        //
+        // 判据不能只用 `CGMainDisplayID()`：某块屏开了 HiDPI 之后，它的物理屏是虚拟屏的
+        // 镜像从属，系统把主屏判给了另一块屏的虚拟屏，菜单顺序就会跟着跳。
+        // 用户认的是「我原来那块主屏」，所以先按记下的身份找，找不到才退回系统当前主屏。
+        let preferredMain = Preferences.mainDisplayIdentity.flatMap { identity in
+            result.first { $0.identity == identity }
+        } ?? result.first { $0.displayID == mainID }
+
+        if let preferredMain,
+           let index = result.firstIndex(where: { $0.displayID == preferredMain.displayID }),
+           index > 0 {
             result.insert(result.remove(at: index), at: 0)
         }
         return result
@@ -562,6 +586,12 @@ final class VirtualDisplayController: DisplayUnitHost {
     @discardableResult
     func setRefreshRate(_ hz: Double, for identity: String) -> Bool {
         guard hz > 0 else { return false }
+        // 菜单已经按面板上限过滤过，这里再挡一次：超过面板原生档位的声明会被系统
+        // 拒绝或静默降级，降级后界面缩放会丢，比直接拒绝更糟。
+        if let target = physicalDisplay(for: identity),
+           hz > maxRefreshRate(for: target.displayID, identity: identity) + 0.5 {
+            return false
+        }
 
         guard let unit = units[identity] else {
             // 这块屏还没启用过虚拟屏：只记偏好，启用时生效。
@@ -582,10 +612,19 @@ final class VirtualDisplayController: DisplayUnitHost {
     /// 不能统一钉到最高档：60Hz 面板声明 144Hz 只会被系统拒绝或降级。
     private func resolvedRefreshRate(for displayID: CGDirectDisplayID,
                                      identity: String) -> Double {
+        let ceiling = maxRefreshRate(for: displayID, identity: identity)
+        // 存的值可能来自旧版本（那会儿没按面板上限过滤），一律夹到上限之内
         if let stored = Preferences.refreshRate(for: identity) {
-            return stored
+            guard stored > ceiling else { return stored }
+            // 顺手把超限值改写回来，否则每次读都要夹一次，菜单与引擎各说各话。
+            // 只在原生尺寸有记录时才改写 —— 没有记录时上限本身不可靠，
+            // 拿它覆盖用户的选择可能把 144 改成 60。
+            if Preferences.nativeSize(for: identity) != nil {
+                Preferences.setRefreshRate(ceiling, for: identity)
+            }
+            return ceiling
         }
-        return Self.panelRefreshRate(displayID) ?? Preferences.fallbackRefreshRate
+        return min(Self.panelRefreshRate(displayID) ?? Preferences.fallbackRefreshRate, ceiling)
     }
 
     /// 物理屏当前刷新率，向下取到最近的可用档位。
@@ -598,6 +637,46 @@ final class VirtualDisplayController: DisplayUnitHost {
 
         let candidates = RefreshRates.selectable.sorted(by: >)
         return candidates.first { $0 <= current + 0.5 } ?? candidates.last
+    }
+
+    /// 这块面板在原生分辨率下能跑的最高刷新率。
+    ///
+    /// 不能取全部模式的最大值：很多面板只在降分辨率时提供更高档位，实测 U2515H 的 75 Hz
+    /// 只存在于 800 × 600、1024 × 768、1280 × 1024 这些尺寸上，2560 × 1440 只有 60 Hz。
+    /// 取最大值会让菜单列出选了也用不了的档位，所以只在原生尺寸那一组模式里找。
+    ///
+    /// 原生尺寸优先用记下的值（见 `Preferences.nativeSize`）；还没记过时退化为
+    /// 「模式表里像素面积最大的一组」，对本机的两块屏都能得出正确结果。
+    private func maxRefreshRate(for displayID: CGDirectDisplayID,
+                                identity: String) -> Double {
+        guard displayID != kCGNullDirectDisplay,
+              let modes = CGDisplayCopyAllDisplayModes(displayID, nil) as? [CGDisplayMode],
+              !modes.isEmpty else {
+            return Preferences.fallbackRefreshRate
+        }
+
+        let native = Preferences.nativeSize(for: identity)
+        let group: [CGDisplayMode]
+        if let native {
+            group = modes.filter { $0.pixelWidth == native.width && $0.pixelHeight == native.height }
+        } else {
+            let biggest = modes.map { $0.pixelWidth * $0.pixelHeight }.max() ?? 0
+            group = modes.filter { $0.pixelWidth * $0.pixelHeight == biggest }
+        }
+
+        let rates = group.map(\.refreshRate).filter { $0 > 0 }
+        guard let maxRate = rates.max() else {
+            // 组内一个有效刷新率都没有（原生尺寸读不到）：退回当前模式
+            return Self.panelRefreshRate(displayID) ?? Preferences.fallbackRefreshRate
+        }
+        return maxRate
+    }
+
+    /// 这块屏当前可选的刷新率档位：固定档位里不超过面板上限的那些。
+    func selectableRefreshRates(for displayID: CGDirectDisplayID,
+                                identity: String) -> [Double] {
+        let ceiling = maxRefreshRate(for: displayID, identity: identity)
+        return RefreshRates.selectable.filter { $0 <= ceiling + 0.5 }
     }
 
     // MARK: - 电源 / 会话状态

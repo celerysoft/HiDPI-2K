@@ -26,6 +26,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
     private let statusRow = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let cleanupItem = NSMenuItem(title: "", action: #selector(runCleanup), keyEquivalent: "")
     private let lockItem = NSMenuItem(title: "", action: #selector(lockColorProfiles), keyEquivalent: "")
+    private let unlockItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
 
     /// 同一块屏的同一类错误只报一次，避免一次拓扑抖动连弹好几个 NSAlert。
     /// 这块屏切回原生（用户主动放弃）时清空对应记录。
@@ -108,11 +109,10 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         menu.addItem(cleanupItem)
 
         lockItem.target = self
-        // 锁定的后果必须写在用户看得到的地方：它会阻止系统之后写入这些描述文件
-        lockItem.toolTip = "锁定后系统无法再写入这些描述文件；做硬件校色前需要先手动解锁"
-            + "（sudo chflags nouchg /Library/ColorSync/Profiles/Displays/*.icc）。"
+        unlockItem.target = self
         refreshLockState()
         menu.addItem(lockItem)
+        menu.addItem(unlockItem)
 
         menu.addItem(.separator())
 
@@ -147,7 +147,11 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
             ? summary.refreshRate
             : summary.preferredRefreshRate
 
-        for hz in RefreshRates.selectable {
+        // 只列这块面板在原生分辨率下真实支持的档位。列出用不了的档位，
+        // 用户点下去只会得到一次失败提示，或者更糟 —— 被系统静默降级成 1:1。
+        let rates = controller.selectableRefreshRates(for: summary.displayID,
+                                                      identity: summary.identity)
+        for hz in rates {
             let item = NSMenuItem(title: RefreshRates.label(hz),
                                   action: #selector(selectRefreshRate(_:)), keyEquivalent: "")
             item.target = self
@@ -155,6 +159,11 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
             item.state = abs(hz - activeRate) < 0.5 ? .on : .off
             // 未启用虚拟屏时仍可点：只记下偏好，启用时生效
             submenu.addItem(item)
+        }
+        if rates.isEmpty {
+            let none = NSMenuItem(title: "没有可用档位", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            submenu.addItem(none)
         }
 
         return submenu
@@ -184,6 +193,13 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         lockItem.isEnabled = unlocked > 0
         if unlocked > 0 {
             lockItem.title = "锁定 \(unlocked) 个未冻结的色彩描述文件…"
+        }
+
+        let locked = ColorSyncHygiene.lockedProfileCount()
+        unlockItem.isHidden = locked == 0
+        unlockItem.isEnabled = locked > 0
+        if locked > 0 {
+            unlockItem.title = "解除 \(locked) 个色彩描述文件的冻结…"
         }
     }
 
@@ -319,7 +335,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         • 关闭虚拟屏幕，显示器立刻恢复原生分辨率
         • 移除登录项和偏好设置
         • 删除本 App 本体与日志
-        • 清理遗留的色彩描述文件（需要管理员密码）
+        • 解除色彩描述文件的冻结并清理遗留文件（需要管理员密码）
 
         系统显示文件、SIP、密封卷都没有被改动过。
         """
