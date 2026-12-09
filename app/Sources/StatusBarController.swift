@@ -26,7 +26,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
     private let statusRow = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let cleanupItem = NSMenuItem(title: "", action: #selector(runCleanup), keyEquivalent: "")
     private let lockItem = NSMenuItem(title: "", action: #selector(lockColorProfiles), keyEquivalent: "")
-    private let unlockItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let unlockItem = NSMenuItem(title: "", action: #selector(unlockColorProfiles), keyEquivalent: "")
 
     /// 同一块屏的同一类错误只报一次，避免一次拓扑抖动连弹好几个 NSAlert。
     /// 这块屏切回原生（用户主动放弃）时清空对应记录。
@@ -193,6 +193,11 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         lockItem.isEnabled = unlocked > 0
         if unlocked > 0 {
             lockItem.title = "锁定 \(unlocked) 个未冻结的色彩描述文件…"
+            // 菜单项末尾的问号徽标：点击后有一步原理说明，用户确认之后才弹密码框。
+            // 直接弹授权框的话，用户根本不知道自己在授权什么。
+            if #available(macOS 14.0, *) {
+                lockItem.badge = NSMenuItemBadge(string: "?")
+            }
         }
 
         let locked = ColorSyncHygiene.lockedProfileCount()
@@ -294,6 +299,9 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
     /// 锁定全部 ICC 描述文件。需要管理员授权（NSAppleScript 的
     /// `with administrator privileges` 会弹系统密码框）。
     @objc private func lockColorProfiles() {
+        // 先讲原理，再要密码。用户点「继续锁定」才进入授权步骤。
+        guard confirmLock() else { return }
+
         lockItem.isEnabled = false
         lockItem.title = "正在申请管理员授权…"
 
@@ -318,6 +326,68 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
             } else {
                 self.alert(title: "部分文件未锁定",
                            message: "仍有 \(remaining) 个描述文件未冻结，可以再点一次。",
+                           style: .warning)
+            }
+        }
+    }
+
+    /// 锁定的原理与代价。放在密码框之前，用户得先知道自己在授权什么。
+    private func confirmLock() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "锁定色彩描述文件"
+        alert.informativeText = """
+        系统每 5 秒重建一次这些色彩描述文件。重建产物每次都不同（内部带创建时间戳），
+        写盘又会通过 fsevents 唤醒 colorsync.useragent，双外接屏下两者合计占满约一个核心，
+        表现为整机变慢、活动监视器与系统设置卡死。
+
+        把文件设为 uchg（不可变）后，系统重建时无法写入，唤醒链随之断开。
+        节拍本身仍在，但每次的开销接近 0。
+
+        代价：之后一切写入都会被拒绝，包括硬件校色产生的更新。做校色前需要先解除冻结。
+        该标记存在文件 inode 上，重启后仍然有效。
+
+        继续将对 /Library/ColorSync/Profiles/Displays 下的 *.icc 设置 uchg，并重启 ColorSync 服务，
+        需要输入管理员密码。
+        """
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "继续锁定")
+        alert.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    /// 解除冻结。校色、或想把系统恢复成默认行为时用。
+    @objc private func unlockColorProfiles() {
+        let alert = NSAlert()
+        alert.messageText = "解除色彩描述文件的冻结？"
+        alert.informativeText = """
+        解除 uchg 标记后，系统会重新开始周期性重建色彩描述文件。
+        双外接屏下 colorsyncd 与 colorsync.useragent 可能重新占满约一个核心。
+
+        需要输入管理员密码。
+        """
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "解除冻结")
+        alert.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        unlockItem.isEnabled = false
+        unlockItem.title = "正在申请管理员授权…"
+
+        ColorSyncHygiene.unlockAll { [weak self] remaining, error in
+            guard let self else { return }
+            self.refreshLockState()
+
+            if let error {
+                self.alert(title: "解除冻结失败", message: error, style: .warning)
+            } else if remaining == 0 {
+                self.alert(title: "已解除冻结",
+                           message: "全部色彩描述文件已恢复可写，ColorSync 服务已重启。",
+                           style: .informational)
+            } else {
+                self.alert(title: "部分文件仍未解锁",
+                           message: "仍有 \(remaining) 个描述文件处于冻结状态，可以再点一次。",
                            style: .warning)
             }
         }
