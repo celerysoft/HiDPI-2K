@@ -77,7 +77,7 @@ tag 名只允许 `v` 加三段数字。禁止使用 `v1.0-single-display` 一类
 当前版本线：
 
 - `v1.0.0`：单显示器基线。
-- `v1.1.0`：规划中，多显示器各自开启 1080p HiDPI。
+- `v1.1.0`：多显示器各自开启 1080p HiDPI。代码已完成，待双屏真机验证通过后打 tag。
 
 ## 提交规范
 
@@ -139,6 +139,7 @@ BREAKING CHANGE: 升级后首次启动会重新分配一次显示器 UUID，
 │   │   ├── StatusBarController.swift # 菜单栏与菜单
 │   │   ├── VirtualDisplayController.swift # 协调者：进程级资源、电源与会话状态、探活子进程
 │   │   ├── DisplayUnit.swift         # 一屏一套：单个物理屏的虚拟屏生命周期与自愈
+│   │   ├── DisplayIdentity.swift     # 物理屏身份到 serialNum 盐值的持久映射
 │   │   ├── VirtualDisplayBridge.{h,m}  # CGVirtualDisplay 私有 API 封装、身份池、刷新率
 │   │   ├── RefreshRates.swift        # 刷新率档位定义
 │   │   ├── ColorSyncHygiene.swift    # 检测与清理残留 ColorSync 描述文件
@@ -176,7 +177,13 @@ GPU 硬件镜像与下采样
 - `DisplayUnit` 管一块物理屏：它自己的 `VirtualDisplayBridge`、镜像关系、`state`、`lastError`、修复预算（`brokeStreak`、`consecutiveRebuilds`、`softMirrorRetries`）。单元不注册任何回调，也不感知电源状态。
 - `VirtualDisplayController` 管进程级资源：显示变化回调、探活子进程、15 秒兜底巡检、电源与会话通知、唤醒静默期。它通过 `DisplayUnitHost` 协议给单元提供 `DisplaysGate`（现在能不能动手）并接收单元上报的动作请求。菜单只与控制器交互。
 
-当前版本仍是单显示器行为：`ensureActiveUnit()` 只认领像素面积最大的一块物理屏，其余忽略。多显示器支持尚未实现，相关调研记录在 `local/` 下（不纳入版本管理）。
+多显示器下每块在线物理屏各有一个 `DisplayUnit`，控制器用物理屏身份（UUID 字符串）作字典键，不用 `CGDirectDisplayID` —— 拔插一次 ID 就会变，身份不会。每块屏的虚拟屏、镜像关系、刷新率、启用状态与修复预算互相独立：一块屏的自愈预算耗尽只让这块屏停手，其余屏继续工作。
+
+菜单每次打开都按当时的在线列表重建：每块屏一个子菜单，内含该屏的分辨率与刷新率；另有「全部启用 HiDPI」「全部切回原生」两项，已处于目标状态的屏跳过。
+
+物理屏镜像到虚拟屏之后不再是 `NSScreen`，而显示器名只有 `NSScreen.localizedName` 一个来源。控制器因此把名字按物理屏身份记在偏好里，菜单优先用实时值，取不到时用上次记下的值。
+
+相关调研记录在 `local/` 下（不纳入版本管理）。
 
 状态判断必须通过子进程完成，原因见「探活必须使用子进程」。
 
@@ -197,7 +204,29 @@ WindowServer 每遇到一个未出现过的身份，执行两项操作：
 
 现行做法：`serialNum` 由帧缓冲几何尺寸固定推导，同一块虚拟屏在全部创建与重建之间复用同一身份。仅在确认身份被降级时切换到下一个槽位。槽位固定为 4 个并循环复用，因此每个几何尺寸最多占用 4 个 UUID。
 
-支持多显示器时，身份推导必须将物理屏标识纳入计算，否则两块同为 3840 × 2160 的虚拟屏会得到相同身份。
+多显示器下几何尺寸不再唯一：两块 2560 × 1440 的物理屏会算出同一个 3840 × 2160 帧缓冲。`serialNum` 因此再混入一个「物理屏盐值」：公式为 `kSerialBase + geo * 4096 + salt * 64 + slot`，`salt` 取值 0 至 63，由 `DisplayIdentity` 按物理屏 UUID 分配并持久化，分配时取当前未被占用的最小整数。槽位的持久化键也带盐值（`serialSlot.<w>x<h>.<salt>`），否则两块同尺寸屏会互相抢占槽位，最终撞到同一个身份。
+
+盐值是持久化记录，不是随机数：同一块屏跨重启、跨拔插都取到同一个值。代价是公式变化让旧版本算出的身份全部失效，每块屏升级后首次运行会各注册一个新的显示器 UUID 与一份新的 ICC 描述文件，一次性，不会随每次创建增长。
+
+由此每块屏每个几何尺寸最多占用 4 个 UUID，接入 N 块同尺寸屏时身份总数上限为 4N。
+
+### 主屏与桌面排列
+
+建立虚拟屏会让 WindowServer 重排一次桌面，规则不由应用决定。实测两块 2560 × 1440 屏同时开启 HiDPI 后，后接入的虚拟屏占住原点 `(0,0)` 并成为主屏，原来的主屏被推到左边，用户看到的是「主屏跳到另一块屏上」。
+
+现行做法分两步：
+
+1. 启用之前记录一份原生布局：用 `CGMainDisplayID()` 找到当前主屏对应的物理屏身份，按各屏横坐标排出从左到右的顺序。只有「一块屏都没在跑虚拟屏」时才记录，否则桌面已经被重排过，记录的是坏布局。
+2. 镜像建立之后，用一次 `CGBeginDisplayConfiguration` 把主屏那块屏放到原点，其余按记录的顺序依次向右排，再 `CGCompleteDisplayConfiguration`。
+
+两条实现约束：
+
+- 只给镜像集合的主屏设置原点，从属屏跟着主屏走，单独设会失败。
+- 不能只凭 `CGDisplayMirrorsDisplay` 判断谁是从属屏。镜像刚建立或刚拆除的一小段时间里，从属关系还没反映到查询结果上，物理屏会短暂报 `mirror=0`，被误当成独立屏摆一次，原点就落到从属屏身上。改用「该屏所属单元是否处于 HiDPI」判断，这个状态由应用自己掌握，没有延迟。
+
+排布结果与目标一致时直接返回，不重复应用配置：每次重排都会触发一轮显示配置回调，无谓地动一次就是给自愈流程添噪音。
+
+用户之后在系统设置里手工调整排列，不会写回这份记录；下一次重建虚拟屏时会按记录的布局摆回去。
 
 ### 模式表顺序
 
@@ -206,6 +235,17 @@ WindowServer 每遇到一个未出现过的身份，执行两项操作：
 ### 探活必须使用子进程
 
 状态不能由本进程读取。主进程的 CoreGraphics 连接在显示配置被其他程序修改后会返回过期值，判断真实拓扑必须另起一个短命子进程（`--check`）向 WindowServer 查询。子进程放在后台队列执行，并设置 3 秒硬超时。
+
+多显示器下探活结果是「所有屏共用一份快照」，不是一屏一份结论。`--check` 只如实报告拓扑，每块在线显示器一行：
+
+```
+display 5 px=3840x2160 pt=1920x1080 mirror=0 asleep=0
+display 1 px=3840x2160 pt=1920x1080 mirror=5 asleep=0
+```
+
+`px` 是帧缓冲尺寸，`pt` 是逻辑尺寸，`mirror` 是镜像主屏的 displayID（0 表示不是镜像从属）。全部显示器都睡着时额外输出一行 `asleep`。
+
+判定由控制器按屏完成：物理屏睡着记为 `asleep`，物理屏不在快照里记为 `idle`，虚拟屏不在快照里记为 `mirrorBroken`，帧缓冲尺寸对但不是逻辑尺寸 2 倍记为 `notHiDPI`，HiDPI 正确且物理屏 mirror 指向该虚拟屏记为 `ok`。子进程一行都解析不出来时整轮结果丢弃，不能当成「所有屏都不在线」——否则每块屏都会被判成 `idle` 而拆掉虚拟屏。
 
 旧版在主线程调用 `readDataToEndOfFile`，每 2.5 秒阻塞一次界面。
 
@@ -236,6 +276,7 @@ WindowServer 每遇到一个未出现过的身份，执行两项操作：
 - 「虚拟屏刷新率必须低于物理屏」的说法不成立。实测声明 144 Hz 后，镜像关系下物理屏与虚拟屏均报告 144.00 Hz。早期版本据此只声明 60 与 120 两档并写入文档，该限制来自代码选择而非硬件能力。
 - HiDPI 模式仅按模式表中的最高档位生成，且不出现在 `CGDisplayCopyAllDisplayModes` 的结果中，只能通过 `CGDisplayCopyDisplayMode` 读取当前生效的模式。因此切换至 90 Hz 的 HiDPI 时，模式表中的 3840 × 2160 只能保留 90 Hz 一档。同时写入 144、120、90、60 全部档位时只会得到最高档的 HiDPI，其余档位退化为 1:1，切换后缩放丢失，界面缩小到 4K 尺寸。
 - 切换档位不能销毁重建，也不能通过 `CGConfigureDisplayWithDisplayMode` 完成，因为该接口枚举不到 HiDPI 模式，无法选中目标模式。实测销毁后在同一进程内重建必然失败，切换身份槽位也只有前两次成功。唯一可行的方式是对同一个 `CGVirtualDisplay` 对象重新调用 `applySettings`，可无限次来回切换，displayID 不变，HiDPI 保持，不产生新的 UUID 与 ICC。
+- 档位按屏独立保存。从未选择过的屏取物理屏当前刷新率向下取最近档位，取不到时用 60 Hz；不能把同一档位套到所有屏上，60 Hz 面板声明 144 Hz 会被系统拒绝或降级。
 
 ### 进程退出
 
@@ -250,6 +291,20 @@ ad-hoc 签名变化后登录项失效，但 `SMAppService.mainApp.status` 仍返
 ### 深度卸载
 
 深度卸载不能删除自身。App 退出后由临时 bash 脚本等待 PID 消失，再执行 `rm -rf`。
+
+`/Library/ColorSync/Profiles/Displays` 里的 ICC 可能带 `uchg` 标记，`find -delete` 删不掉，脚本必须先 `chflags nouchg` 再删除。否则卸载会提示成功，文件仍然存在。
+
+### 双外接屏的 ColorSync 写盘循环
+
+本机（Mac mini，两块外接 2560 × 1440）接双屏时，`colorsyncd` 每 5.05 秒重建一次设备描述文件。重建产物不幂等（ICC 头部的时间戳每轮刷新），写盘触发 fsevents，`colorsync.useragent` 被反复唤醒，两个进程合计占满约一个核心；活动监视器与系统设置的显示器页会卡死。调研记录见 `local/2026-12-09-colorsync-loop`，不纳入版本管理。
+
+把 `/Library/ColorSync/Profiles/Displays/*.icc` 设为 `uchg` 可以止住这条链：`colorsyncd` 的重建是 unlink 加 create，文件存在且带 `uchg` 时 unlink 被拒，写不进去，fsevents 不再触发。节拍本身仍在，但每次节拍的开销归零。
+
+菜单因此提供「锁定 N 个未冻结的色彩描述文件…」，通过 `NSAppleScript` 申请管理员授权执行 `chflags uchg` 并重启 ColorSync 服务。这一项只在存在未冻结文件时显示。
+
+两项必须写进使用方须知：锁定会阻止之后的一切写入，包括硬件校色产生的更新，校色前要手动 `chflags nouchg` 解锁；新建虚拟屏身份会注册一份新的、未锁定的 ICC，循环可能复发，需要再锁一次。
+
+`uchg` 标记存在 inode 上，重启后保留。已知副作用：重启后自定义颜色描述文件的指派可能不落地，`ColorSyncDeviceCopyDeviceInfo` 仍记着指派，`CGDisplayCopyColorSpace` 却回退到 sRGB，重新指派一次即恢复，且不触发循环。
 
 ### 依赖 WindowServer 连接
 
@@ -292,20 +347,27 @@ ad-hoc 签名变化后登录项失效，但 `SMAppService.mainApp.status` 仍返
 
 ```bash
 system_profiler SPDisplaysDataType        # 确认虚拟屏与镜像状态
-/Applications/HiDPI.app/Contents/MacOS/HiDPI --check   # 探活子进程的原始输出
+/Applications/HiDPI.app/Contents/MacOS/HiDPI --check   # 探活子进程的原始输出，每块屏一行
+```
+
+判断 ColorSync 循环是否复发，用 `top` 或 CPU 时间增量，不要用 `ps -o %cpu` —— 后者是进程生命周期平均占用，刚重启时会误报：
+
+```bash
+top -l 2 -o cpu -n 10 -stats pid,command,cpu    # colorsync.useragent 应接近 0
 ```
 
 查看残留记录：
 
 ```bash
-ls /Library/ColorSync/Profiles/Displays | grep HiDPI    # 累积的 ICC 描述文件
+ls -lO /Library/ColorSync/Profiles/Displays | grep HiDPI    # 累积的 ICC 与 uchg 标记
 defaults read /Library/Preferences/com.apple.windowserver.displays.plist | grep -c UsedUUIDs
+defaults read local.hidpi4k                                 # 盐值、槽位、按屏偏好
 ```
 
 ## 已知限制
 
-1. 镜像模式：物理屏是虚拟屏的硬件镜像，不能同时作为独立的第二桌面扩展。仅连接一块屏时无影响。
-2. 切换刷新率需要重建模式表，会出现一次短暂黑屏闪烁。
+1. 镜像模式：每块物理屏镜像到自己的虚拟屏，屏与屏之间仍可扩展桌面；但一块物理屏不能同时作为虚拟屏的镜像目标与独立桌面使用。
+2. 切换刷新率需要重建模式表，会出现一次短暂黑屏闪烁。档位按屏独立保存，默认跟随各面板当前刷新率。
 3. HDR、夜览、True Tone 在镜像关系下受虚拟屏能力集限制，表现可能与原生模式不同。
 4. 帧缓冲上限为 3840 × 2160，超出时系统会静默降级。1440p 逻辑分辨率搭配 2 倍渲染需要 5120 × 2880 帧缓冲，超出上限。
 5. `CGVirtualDisplay` 为私有接口，系统升级可能变更。
