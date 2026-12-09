@@ -172,6 +172,9 @@ final class VirtualDisplayController: DisplayUnitHost {
                 Log.info("HiDPI 2K: 启动时处于锁屏，等解锁后再恢复")
                 return
             }
+            // 恢复之前先对齐单元：上次运行留下的孤儿虚拟屏对应的物理屏可能换了 UUID，
+            // 不先认领就会给它再建一套虚拟屏
+            self.reconcileUnits()
             self.restoreEnabledUnits()
         }
     }
@@ -499,6 +502,7 @@ final class VirtualDisplayController: DisplayUnitHost {
         let unit = DisplayUnit(
             displayID: target.displayID,
             identity: target.identity,
+            panelKey: target.panelKey,
             salt: DisplayIdentity.salt(for: target.identity),
             framebufferSize: HiDPITarget.framebufferSize,
             refreshRate: resolvedRefreshRate(for: target.displayID, identity: target.identity),
@@ -515,6 +519,8 @@ final class VirtualDisplayController: DisplayUnitHost {
     private struct PhysicalDisplay {
         let displayID: CGDirectDisplayID
         let identity: String
+        /// 面板签名，系统换掉显示器 UUID 后仍能认出这是同一块屏
+        let panelKey: String?
         let name: String
         let pixelArea: Int
     }
@@ -556,8 +562,15 @@ final class VirtualDisplayController: DisplayUnitHost {
             let identity = Self.identity(of: id)
             // 尚未镜像时记下原生像素尺寸：镜像之后这块屏报告的模式属于虚拟屏，
             // 再想读它自己的原生尺寸就读不到了。
-            if CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay {
-                let w = CGDisplayPixelsWide(id), h = CGDisplayPixelsHigh(id)
+            //
+            // 三个前提缺一不可：屏是醒着的、不是别人的镜像从属、当前模式是 1:1。
+            // 显示器刚睡下或镜像刚拆掉的那一瞬间会报一档缩放模式（实测 S2721DGF
+            // 的 2560 × 1440 被记成 1920 × 1080），记下来会污染刷新率上限。
+            if CGDisplayIsAsleep(id) == 0,
+               CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay,
+               let mode = CGDisplayCopyDisplayMode(id),
+               mode.pixelWidth == mode.width, mode.pixelHeight == mode.height {
+                let w = mode.pixelWidth, h = mode.pixelHeight
                 let recorded = Preferences.nativeSize(for: identity)
                 if w > 0, h > 0,
                    recorded?.width != w || recorded?.height != h {
@@ -567,6 +580,7 @@ final class VirtualDisplayController: DisplayUnitHost {
             result.append(PhysicalDisplay(
                 displayID: id,
                 identity: identity,
+                panelKey: Self.panelKey(of: id),
                 name: resolvedName(of: id, identity: identity, screenNames: names),
                 pixelArea: CGDisplayPixelsWide(id) * CGDisplayPixelsHigh(id)
             ))
@@ -628,11 +642,37 @@ final class VirtualDisplayController: DisplayUnitHost {
     /// （见 DisplayIdentity），否则同尺寸的两块虚拟屏会撞身份。
     static func identity(of displayID: CGDirectDisplayID) -> String {
         guard displayID != kCGNullDirectDisplay else { return "none" }
-        if let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue() {
-            return CFUUIDCreateString(nil, uuid) as String
+        if let uuid = uuidString(of: displayID) {
+            return uuid
         }
         // 拿不到 UUID 时退回 displayID：拔插后会变，但至少不会和别的屏撞键
         return "display-\(displayID)"
+    }
+
+    /// 与 `identity(of:)` 同源，但读不到 UUID 时返回 nil。
+    ///
+    /// 单元用它判断「手上这个 displayID 还是不是我那块屏」。读不到时不能当成
+    /// 「不是我的」——那会让一块正常的屏被判成已拔出而拆掉虚拟屏。
+    static func uuidString(of displayID: CGDirectDisplayID) -> String? {
+        guard displayID != kCGNullDirectDisplay else { return nil }
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue() else {
+            return nil
+        }
+        return CFUUIDCreateString(nil, uuid) as String
+    }
+
+    /// 面板签名：厂商 + 型号 + EDID 序列号。
+    ///
+    /// 系统偶尔会给同一块面板重新分配显示器 UUID。实测 U2515H 在本机就在
+    /// `A6A30596` 与 `A24D4067` 之间换过一次，两次的 EDID 完全相同，只有 UUID 变了。
+    /// UUID 是单元与偏好的键，换一次就会多出一个单元、多建一块虚拟屏。
+    ///
+    /// 序列号为 0 的面板没有可用的签名，返回 nil，此时只认 UUID。
+    static func panelKey(of displayID: CGDirectDisplayID) -> String? {
+        guard displayID != kCGNullDirectDisplay else { return nil }
+        let serial = CGDisplaySerialNumber(displayID)
+        guard serial != 0 else { return nil }
+        return "\(CGDisplayVendorNumber(displayID))-\(CGDisplayModelNumber(displayID))-\(serial)"
     }
 
     // MARK: - 刷新率
@@ -853,6 +893,9 @@ final class VirtualDisplayController: DisplayUnitHost {
 
         Log.info("HiDPI 2K: 恢复自愈（%@），静默 %.0f 秒", reason, Self.wakeSettleWindow)
 
+        // 唤醒时系统可能给某块屏换了 UUID，先对齐单元再接回它自己的虚拟屏
+        reconcileUnits()
+
         // 锁屏期间被搁置的切换，现在补上
         flushPendingStates()
 
@@ -971,7 +1014,7 @@ final class VirtualDisplayController: DisplayUnitHost {
     /// 再按屏把结论路由给各单元。
     private func scheduleProbe() {
         // 拔插后 displayID 会变，先把单元里的旧值对齐，否则镜像和探活会落到已消失的显示器上
-        rebindUnits()
+        reconcileUnits()
 
         let targets = units.values.filter { $0.state == .hidpi && !$0.isHalted }
         guard !targets.isEmpty, !probeInFlight, !gate.isSuspended, gate.allowsAction else {
@@ -1000,12 +1043,47 @@ final class VirtualDisplayController: DisplayUnitHost {
         }
     }
 
-    private func rebindUnits() {
+    /// 把单元字典与当前拓扑对齐：认领换了 UUID 的屏、更新 displayID、清掉离线的单元。
+    ///
+    /// 每一步都必须按顺序做：先认领，否则换了 UUID 的屏会被当成新屏再建一套单元；
+    /// 再对齐 displayID，最后才清理。
+    private func reconcileUnits() {
         let targets = physicalDisplays()
+        let onlineIdentities = Set(targets.map(\.identity))
+
+        adoptReidentifiedUnits(targets: targets, onlineIdentities: onlineIdentities)
+
         for target in targets {
             units[target.identity]?.rebind(displayID: target.displayID)
         }
-        pruneDetachedUnits(onlineIdentities: Set(targets.map(\.identity)))
+        pruneDetachedUnits(onlineIdentities: onlineIdentities)
+    }
+
+    /// 系统给某块物理屏换了显示器 UUID 时，把已有的单元与偏好接到新身份上。
+    ///
+    /// 判据是面板签名，不是 UUID：同一块面板的 EDID 不变。只在旧身份已经不在线时认领 ——
+    /// 新旧两个身份同时在线，说明真的是两块屏，不能抢。
+    ///
+    /// 不认领的后果实测过：单元被当成新屏再建一套，于是同一块物理屏有两个单元，
+    /// 各自的虚拟屏都在抢它，画面一会儿有内容一会儿只剩壁纸，显示器列表里还多出一块
+    /// 「HiDPI 1920 × 1080」。同时新身份会分配新盐值，白烧一个显示器 UUID 与一份 ICC。
+    private func adoptReidentifiedUnits(targets: [PhysicalDisplay],
+                                        onlineIdentities: Set<String>) {
+        for target in targets where units[target.identity] == nil {
+            guard let key = target.panelKey else { continue }
+            guard let unit = units.values.first(where: {
+                $0.panelKey == key && !onlineIdentities.contains($0.identity)
+            }) else { continue }
+
+            let oldIdentity = unit.identity
+            Preferences.migrateIdentity(from: oldIdentity, to: target.identity)
+            DisplayIdentity.migrate(from: oldIdentity, to: target.identity)
+            units.removeValue(forKey: oldIdentity)
+            unit.adopt(identity: target.identity, displayID: target.displayID)
+            units[target.identity] = unit
+            Log.info("HiDPI 2K: 系统给 %@ 换了显示器 UUID（%@ → %@），沿用原单元与盐值 %u",
+                     target.name, oldIdentity, target.identity, unit.salt)
+        }
     }
 
     /// 已经拔掉、虚拟屏也释放完的单元没有保留价值。
@@ -1074,6 +1152,10 @@ final class VirtualDisplayController: DisplayUnitHost {
             guard let self, self.units[unit.identity] === unit else { return }
             self.scheduleProbe()
         }
+    }
+
+    func uuidStringOfDisplay(_ displayID: CGDirectDisplayID) -> String? {
+        Self.uuidString(of: displayID)
     }
 
     // MARK: - 辅助

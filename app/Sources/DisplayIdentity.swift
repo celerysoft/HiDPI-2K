@@ -37,6 +37,20 @@ enum DisplayIdentity {
         return assigned
     }
 
+    /// 物理屏换了显示器 UUID：把盐值记录复制到新身份上。
+    ///
+    /// 必须跟着搬，否则新身份会分配一个新盐值，等于给同一块屏换一个虚拟屏身份 ——
+    /// 系统会为它注册新的显示器 UUID 与 ICC 描述文件，正是身份复用要避免的开销。
+    /// 旧身份的记录保留，系统把 UUID 换回去时仍取到同一个盐值。
+    static func migrate(from old: String, to new: String) {
+        guard !old.isEmpty, !new.isEmpty, old != new else { return }
+        let store = Preferences.store
+        guard let value = store.object(forKey: prefix + old) else { return }
+        if store.object(forKey: prefix + new) == nil {
+            store.set(value, forKey: prefix + new)
+        }
+    }
+
     /// 每个盐值当前被几块屏占用。用计数而不是集合，是为了在 64 个都被占满时还能挑出最空闲的。
     private static func usageCounts(in store: UserDefaults) -> [Int: Int] {
         var counts: [Int: Int] = [:]

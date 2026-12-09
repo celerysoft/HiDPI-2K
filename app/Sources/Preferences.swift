@@ -91,6 +91,34 @@ enum Preferences {
         !enabledIdentities.isEmpty
     }
 
+    /// 物理屏换了显示器 UUID：把按身份记录的偏好复制到新身份上。
+    ///
+    /// 系统偶尔会给同一块面板重新分配 UUID（实测 U2515H 在 `A6A30596` 与 `A24D4067`
+    /// 之间换过一次，两次的 EDID 完全相同）。身份是各级偏好键的一部分，不搬的话这块屏
+    /// 会被当成从没配置过的屏：盐值重新分配（等于换一个虚拟屏身份，多一份 UUID 与 ICC）、
+    /// 启动恢复失效、布局记录里找不到它。
+    ///
+    /// 旧身份的值保留不删：系统把 UUID 换回去时还能接着用同一份配置，不必重新分配盐值。
+    static func migrateIdentity(from old: String, to new: String) {
+        guard !old.isEmpty, !new.isEmpty, old != new else { return }
+        let store = store
+
+        for prefix in [enabledPrefix, refreshRatePrefix, namePrefix, nativeSizePrefix] {
+            guard let value = store.object(forKey: prefix + old) else { continue }
+            if store.object(forKey: prefix + new) == nil {
+                store.set(value, forKey: prefix + new)
+            }
+        }
+
+        let order = layoutOrder
+        if order.contains(old) {
+            layoutOrder = order.map { $0 == old ? new : $0 }
+        }
+        if mainDisplayIdentity == old {
+            mainDisplayIdentity = new
+        }
+    }
+
     // MARK: - 刷新率
 
     /// 这块屏选定的刷新率。从未设置过时返回 nil，由调用方按面板当前刷新率推导档位。

@@ -72,6 +72,11 @@ protocol DisplayUnitHost: AnyObject {
 
     /// 请在指定延迟后重新探活一次
     func unitNeedsQuickRecheck(_ unit: DisplayUnit, delay: TimeInterval)
+
+    /// 这个 displayID 现在对应的显示器 UUID。读不到时返回 nil，调用方不作结论。
+    ///
+    /// 系统会回收 `CGDirectDisplayID` 并分配给别的屏，单元不能只看 ID 就动手。
+    func uuidStringOfDisplay(_ displayID: CGDirectDisplayID) -> String?
 }
 
 /// 一屏一套控制器：一个物理显示器，以及为它创建的那块虚拟屏。
@@ -101,7 +106,13 @@ final class DisplayUnit {
     private(set) var displayID: CGDirectDisplayID
 
     /// 物理屏的稳定身份，跨拔插与重连保持不变。控制器用它做单元字典的键。
-    let identity: String
+    ///
+    /// 例外是系统给同一块面板重新分配 UUID：此时控制器按面板签名认出它，
+    /// 由 `adopt(identity:displayID:)` 就地改写，不销毁重建。
+    private(set) var identity: String
+
+    /// 面板签名（厂商 + 型号 + EDID 序列号）。UUID 变了但面板没变时靠它认人。
+    let panelKey: String?
 
     /// 由物理屏身份分配到的盐值，混入虚拟屏的 serialNum 推导 ——
     /// 否则两块同为 3840 × 2160 的虚拟屏会算出同一个身份，WindowServer 会把它们当成同一块屏。
@@ -151,12 +162,14 @@ final class DisplayUnit {
 
     init(displayID: CGDirectDisplayID,
          identity: String,
+         panelKey: String?,
          salt: UInt32,
          framebufferSize: CGSize,
          refreshRate: Double,
          host: DisplayUnitHost) {
         self.displayID = displayID
         self.identity = identity
+        self.panelKey = panelKey
         self.salt = salt
         self.framebufferSize = framebufferSize
         self.preferredRefreshRate = refreshRate
@@ -318,6 +331,12 @@ final class DisplayUnit {
     func mirror(force: Bool, origin: CGPoint? = nil) -> Bool {
         guard bridge.isActive else { return false }
         guard displayID != kCGNullDirectDisplay else { return false }
+        // 动手之前先确认这个 displayID 还是本屏的。系统回收 ID 后可能把它分配给
+        // 另一块物理屏，此时两块单元会互相把同一块屏镜像到各自的虚拟屏，画面来回跳。
+        if let current = host?.uuidStringOfDisplay(displayID), current != identity {
+            Log.info("HiDPI 2K: 跳过镜像 —— display \(displayID) 已不属于本屏")
+            return false
+        }
 
         if !force && origin == nil && CGDisplayMirrorsDisplay(displayID) == bridge.displayID {
             return true
@@ -347,13 +366,29 @@ final class DisplayUnit {
         self.displayID = displayID
     }
 
+    /// 系统给这块面板换了显示器 UUID：把单元就地接到新身份上。
+    ///
+    /// 虚拟屏、镜像关系与修复预算都不动 —— 面板没变，虚拟屏也就不必重建。
+    /// 偏好迁移由控制器在调用前完成（见 `Preferences.migrateIdentity`）。
+    func adopt(identity newIdentity: String, displayID newDisplayID: CGDirectDisplayID) {
+        identity = newIdentity
+        displayID = newDisplayID
+    }
+
     // MARK: - 探活结论
 
     /// 从一次全局探活快照里得出本屏的结论。
     func probeResult(in snapshot: ProbeSnapshot) -> ProbeResult {
-        snapshot.verdict(physicalID: displayID,
-                         virtualID: virtualDisplayID,
-                         framebuffer: framebufferSize)
+        // 先确认这个 displayID 现在还属于本屏。系统回收 ID 并分配给别的物理屏之后，
+        // 残留单元会把自己当成那块屏的主人：探活读出的是别人的镜像关系，于是不断
+        // 「修复」，把别人的屏抢过来镜像到自己的虚拟屏上。
+        if displayID == kCGNullDirectDisplay { return .idle }
+        if let current = host?.uuidStringOfDisplay(displayID), current != identity {
+            return .idle
+        }
+        return snapshot.verdict(physicalID: displayID,
+                                virtualID: virtualDisplayID,
+                                framebuffer: framebufferSize)
     }
 
     /// 处理本屏的探活结论。
