@@ -14,7 +14,7 @@ enum Preferences {
     private static let layoutOrderKey = "layoutOrder"
     private static let nativeSizePrefix = "nativeSize."
 
-    /// 偏好域。v1.1.0 起随应用改名改为 `local.hidpi2k`，旧域由迁移搬到新域。
+    /// 偏好域。v0.1.0 起随应用改名改为 `local.hidpi2k`，旧域由迁移搬到新域。
     private static let domainName = "local.hidpi2k"
 
     /// 改名前的偏好域。
