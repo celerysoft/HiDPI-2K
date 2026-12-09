@@ -13,7 +13,19 @@ FOUNDATION_EXPORT NSArray<NSNumber *> *VDBSupportedRefreshRates(void);
 /// 身份策略：同一个帧缓冲尺寸在多次创建之间复用**固定的 serialNum**，
 /// 因此 WindowServer 不会反复分配新的显示器 UUID 和 ICC 描述文件。
 /// 只有确认身份被降级时才调用 resetIdentity 切到下一个槽位（槽位固定 4 个，有上限）。
+///
+/// 多显示器下同一几何尺寸会被多块物理屏共用，身份还必须再混入物理屏标识（盐值），
+/// 否则两块同为 3840 × 2160 的虚拟屏会算出同一个 serialNum，被 WindowServer 当成同一块屏。
 @interface VirtualDisplayBridge : NSObject
+
+/// 物理屏标识盐值，取值 0…63，默认 0。必须在 create 之前调用。
+///
+/// 盐值与几何尺寸、槽位一起决定 serialNum，也决定槽位的持久化键 ——
+/// 槽位键不带盐值的话，两块同尺寸屏会互相偷槽位，换身份重建时撞在一起。
+- (void)setIdentitySalt:(uint32_t)salt;
+
+/// 当前盐值（调试 / 日志用）。
+@property (nonatomic, readonly) uint32_t identitySalt;
 
 /// 创建 HiDPI 虚拟屏。帧缓冲 fbW×fbH，逻辑分辨率自动为它的一半。
 ///

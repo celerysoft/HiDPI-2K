@@ -1,7 +1,10 @@
 import AppKit
 import CoreGraphics
 
-/// 单屏基线使用的目标几何。多屏上线后，帧缓冲尺寸改由每个 DisplayUnit 依据物理屏自行推导。
+/// 虚拟屏的目标几何。逻辑分辨率是帧缓冲的一半，所以 3840 × 2160 对应 1920 × 1080。
+///
+/// 每块物理屏用的帧缓冲相同，靠身份盐值区分（见 DisplayIdentity）——
+/// 不能靠改帧缓冲尺寸来区分，那会把逻辑分辨率一起改掉。
 enum HiDPITarget {
     static let framebufferSize = CGSize(width: 3840, height: 2160)
 }
@@ -91,11 +94,12 @@ final class DisplayUnit {
     /// 物理屏标识。拔插后 CGDirectDisplayID 会变，由控制器在刷新时更新。
     private(set) var displayID: CGDirectDisplayID
 
-    /// 物理屏的稳定身份，跨拔插与重连保持不变。
-    ///
-    /// 多屏上线后，虚拟屏的 serialNum 推导必须混入这个值 —— 否则两块同为
-    /// 3840 × 2160 的虚拟屏会算出同一个身份，WindowServer 会把它们当成同一块屏。
+    /// 物理屏的稳定身份，跨拔插与重连保持不变。控制器用它做单元字典的键。
     let identity: String
+
+    /// 由物理屏身份分配到的盐值，混入虚拟屏的 serialNum 推导 ——
+    /// 否则两块同为 3840 × 2160 的虚拟屏会算出同一个身份，WindowServer 会把它们当成同一块屏。
+    let salt: UInt32
 
     /// 本屏的目标帧缓冲尺寸，逻辑分辨率为它的一半。
     let framebufferSize: CGSize
@@ -107,6 +111,10 @@ final class DisplayUnit {
 
     private(set) var state: DisplayState = .native
     private(set) var lastError: String?
+
+    /// 自动修复预算耗尽后置位。多屏下不能因为一块屏失败就连带停掉其他屏，
+    /// 所以「停手」是每块屏自己的状态，而不是控制器的全局状态。
+    private(set) var isHalted = false
 
     /// 本屏选定 / 即将使用的刷新率
     var preferredRefreshRate: Double
@@ -124,22 +132,31 @@ final class DisplayUnit {
         state == .hidpi ? bridge.refreshRate : 0
     }
 
+    /// 虚拟屏的 CGDirectDisplayID，未创建时为 kCGNullDirectDisplay
+    var virtualDisplayID: CGDirectDisplayID {
+        bridge.displayID
+    }
+
     /// 现在允许探活和修复吗
     private var canRepairNow: Bool {
         guard let host, host.gate.allowsAction else { return false }
-        return state == .hidpi
+        return state == .hidpi && !isHalted
     }
 
     init(displayID: CGDirectDisplayID,
          identity: String,
+         salt: UInt32,
          framebufferSize: CGSize,
          refreshRate: Double,
          host: DisplayUnitHost) {
         self.displayID = displayID
         self.identity = identity
+        self.salt = salt
         self.framebufferSize = framebufferSize
         self.preferredRefreshRate = refreshRate
         self.host = host
+        // 盐值必须在 create 之前设好，serialNum 只在建屏那一刻参与推导
+        bridge.setIdentitySalt(salt)
     }
 
     // MARK: - 切换
@@ -148,9 +165,13 @@ final class DisplayUnit {
     func apply(_ newState: DisplayState, silentIfFailed: Bool = false) {
         consecutiveRebuilds = 0
         brokeStreak = 0
+        // 用户主动操作 = 重新给一轮机会，不再因为之前连续失败而保持停手
+        isHalted = false
 
         switch newState {
         case .native:
+            // 先落盘再销毁：顺序反过来的话，进程在中间被强杀会留下「已关闭但记着启用」
+            Preferences.setEnabled(false, for: identity)
             transitionToNative()
         case .hidpi:
             transitionToHiDPI(silentIfFailed: silentIfFailed)
@@ -232,6 +253,8 @@ final class DisplayUnit {
         guard hz > 0 else { return false }
 
         preferredRefreshRate = hz
+        // 不管虚拟屏在不在跑都记下来：按屏持久化，下次启用这块屏时直接生效
+        Preferences.setRefreshRate(hz, for: identity)
 
         guard state == .hidpi, bridge.isActive else {
             host?.unitDidUpdate(self)
@@ -288,9 +311,16 @@ final class DisplayUnit {
 
     // MARK: - 探活结论
 
-    /// 处理探活子进程给出的本屏结论。
+    /// 从一次全局探活快照里得出本屏的结论。
+    func probeResult(in snapshot: ProbeSnapshot) -> ProbeResult {
+        snapshot.verdict(physicalID: displayID,
+                         virtualID: virtualDisplayID,
+                         framebuffer: framebufferSize)
+    }
+
+    /// 处理本屏的探活结论。
     ///
-    /// 控制器负责运行子进程并把结果路由到这里；.asleep 的结果不会传进来。
+    /// 控制器负责运行子进程、按屏判定，再把属于这块屏的那一份路由过来。
     func handleProbe(_ result: ProbeResult) {
         guard canRepairNow else { return }
 
@@ -455,7 +485,7 @@ final class DisplayUnit {
 
     // MARK: - 辅助
 
-    /// 清零修复预算。
+    /// 清零修复预算，并解除「停手」状态。
     ///
     /// 唤醒、解锁、以及「连续失败后停手又重新开始监听」这三种情况都要调一次 ——
     /// 正常的睡眠唤醒和用户主动重试都不该被算成修复失败。
@@ -463,6 +493,17 @@ final class DisplayUnit {
         brokeStreak = 0
         consecutiveRebuilds = 0
         softMirrorRetries = 0
+        isHalted = false
+    }
+
+    /// 修复预算耗尽：本屏停止自动修复，等用户手动重试或下一次唤醒。
+    ///
+    /// 多屏下只停这一块屏 —— 另一块屏的虚拟屏可能好好的，没必要陪它一起放弃。
+    func haltAutoRepair() {
+        brokeStreak = 0
+        consecutiveRebuilds = 0
+        softMirrorRetries = 0
+        isHalted = true
     }
 
     /// 释放虚拟屏。物理屏会自行恢复原生分辨率。
@@ -476,9 +517,10 @@ final class DisplayUnit {
         lastRateSwitchAt = nil
     }
 
-    /// 让下次启动恢复 HiDPI（用户主动选了 HiDPI 才记）
+    /// 记录这块屏处于 HiDPI。按屏持久化，下次启动只恢复真正的这几块，
+    /// 而不是把所有在线屏一起点亮。
     private func markHiDPIEnabled() {
-        Preferences.restoreHiDPIOnLaunch = true
+        Preferences.setEnabled(true, for: identity)
         Preferences.hasEverEnabledHiDPI = true
     }
 }

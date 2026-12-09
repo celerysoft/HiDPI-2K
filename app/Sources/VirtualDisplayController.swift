@@ -14,11 +14,28 @@ enum DisplayState {
     }
 }
 
+/// 菜单需要的一块在线物理屏的信息。
+///
+/// 菜单不直接接触 DisplayUnit：单元的生命周期由控制器掌握，菜单只读一份摘要，
+/// 再用 identity 把动作投回去。
+struct DisplaySummary {
+    let identity: String
+    let displayID: CGDirectDisplayID
+    let name: String
+    let state: DisplayState
+    /// 虚拟屏实际刷新率，未启用时为 0
+    let refreshRate: Double
+    /// 选定 / 即将使用的刷新率（没启用虚拟屏时也能读）
+    let preferredRefreshRate: Double
+}
+
 protocol VirtualDisplayControllerDelegate: AnyObject {
     /// 状态或刷新率变化，需要刷新菜单
     func displayControllerDidUpdate(_ controller: VirtualDisplayController)
-    /// 出现需要用户知道的问题
-    func displayController(_ controller: VirtualDisplayController, didFailWith message: String)
+    /// 出现需要用户知道的问题。identity 指出是哪块屏出的问题，nil 表示无从归属。
+    func displayController(_ controller: VirtualDisplayController,
+                           didFailWith message: String,
+                           identity: String?)
 }
 
 // MARK: - CoreGraphics 重配置回调
@@ -40,15 +57,19 @@ private func hidpiDisplayReconfigCallback(_ display: CGDirectDisplayID,
 /// - 每块屏自己的虚拟屏、镜像关系、修复预算在 DisplayUnit；
 /// - 菜单只与控制器交互，不直接看见 DisplayUnit。
 ///
-/// 当前版本仍是**单显示器**行为：控制器只认领一块物理屏（像素面积最大的那块），
-/// 其余全部忽略。多显示器支持需要在选择策略、探活协议与身份推导上一并改动，
-/// 见 AGENTS.md「多显示器改造」。
+/// 多显示器下每块在线物理屏各有一套单元，互不影响：一块屏的修复预算耗尽只让它自己停手，
+/// 其余屏继续自愈（见 `DisplayUnit.isHalted`）。
 ///
 /// 关键约束（都是实测踩出来的）：
 /// - 本进程的 CoreGraphics 连接在别人改过显示配置后会读到**过期状态**，
 ///   所以判断真实拓扑必须另起一个短命子进程（`--check`）去问 WindowServer；
 /// - 修复动作必须是**有上限**的：每重建一次虚拟屏就有可能让系统分配新的显示器
 ///   UUID 与 ICC 描述文件，无上限重试会把系统拖死。
+///
+/// 单元字典的键是物理屏身份（UUID 字符串），不是 CGDirectDisplayID ——
+/// 拔插一次 displayID 就会变，身份不会。
+///
+/// 本类的公开方法都要求在主线程调用：`NSScreen.screens` 与菜单操作都只能在主线程。
 final class VirtualDisplayController: DisplayUnitHost {
 
     /// 低频兜底巡检间隔。事件回调已经覆盖绝大多数情况，这里只防漏。
@@ -66,19 +87,22 @@ final class VirtualDisplayController: DisplayUnitHost {
     /// 全局动作闸门，单元通过 DisplayUnitHost 读取
     let gate = DisplaysGate()
 
-    /// 当前受管的物理屏单元。单显示器版本下至多一个。
-    private(set) var activeUnit: DisplayUnit?
+    /// 当前受管的物理屏单元，键为物理屏身份
+    private var units: [String: DisplayUnit] = [:]
 
     private(set) var lastError: String?
 
     private var safetyTimer: Timer?
     private var pendingCheck: DispatchWorkItem?
-    private var isWorking = false
     private var probeInFlight = false
     private var isObserving = false
 
-    /// 锁屏 / 睡眠期间被搁置的恢复请求，等解锁后再执行
-    private var pendingRestore = false
+    /// 正在应用桌面排列。排列本身会触发显示配置回调，没有这个闸门会自激。
+    private var isArranging = false
+    private var arrangeWork: DispatchWorkItem?
+
+    /// 锁屏 / 睡眠期间被搁置的状态切换，等解锁后再执行
+    private var pendingStates: [String: DisplayState] = [:]
 
     /// 等解锁的兜底轮询（防止漏掉解锁通知后一直不恢复）
     private var unlockWatch: DispatchWorkItem?
@@ -86,23 +110,36 @@ final class VirtualDisplayController: DisplayUnitHost {
     /// 系统状态通知的 token，退出时注销
     private var systemObservers: [NSObjectProtocol] = []
 
-    /// 用户选定 / 即将使用的刷新率（虚拟屏未启用时也能读到）
-    private(set) var preferredRefreshRate: Double = Preferences.refreshRate
-
     /// 可选刷新率档位（与建屏时使用的同一份列表）
     var availableRefreshRates: [Double] {
         RefreshRates.selectable
     }
 
-    /// 当前目标状态。没有受管物理屏时视为原生。
+    /// 总体状态：任一块屏处于 HiDPI 即为 HiDPI。
     var state: DisplayState {
-        activeUnit?.state ?? .native
+        units.values.contains { $0.state == .hidpi } ? .hidpi : .native
     }
 
-    /// 虚拟屏当前实际刷新率，未启用时为 0
+    /// 任一单元的实际刷新率（多屏取最高的一块）。菜单已改为逐屏展示，
+    /// 这里留给需要单值的调用方。
     var refreshRate: Double {
-        guard let unit = activeUnit, unit.state == .hidpi else { return 0 }
-        return unit.refreshRate
+        units.values.filter { $0.state == .hidpi }.map(\.refreshRate).max() ?? 0
+    }
+
+    /// 菜单数据源。按在线顺序列出全部物理屏，主屏排在最前。
+    var displaySummaries: [DisplaySummary] {
+        physicalDisplays().map { target in
+            let unit = units[target.identity]
+            return DisplaySummary(
+                identity: target.identity,
+                displayID: target.displayID,
+                name: target.name,
+                state: unit?.state ?? .native,
+                refreshRate: unit?.refreshRate ?? 0,
+                preferredRefreshRate: unit?.preferredRefreshRate
+                    ?? resolvedRefreshRate(for: target.displayID, identity: target.identity)
+            )
+        }
     }
 
     deinit {
@@ -116,141 +153,451 @@ final class VirtualDisplayController: DisplayUnitHost {
     func start() {
         LegacyCleanup.migrateIfNeeded()
         startWatchingSystemState()
+        migrateLegacyPreferencesIfNeeded()
 
-        if Preferences.restoreHiDPIOnLaunch {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-                guard let self else { return }
-                // 开机自动登录后如果立刻锁屏，这时候建屏必然失败，等解锁再来
-                if self.gate.isSuspended {
-                    self.pendingRestore = true
-                    Log.info("HiDPI: 启动时处于锁屏，等解锁后再恢复")
-                    return
-                }
-                self.apply(.hidpi, silentIfFailed: true)
-            }
-        } else {
+        guard Preferences.restoreHiDPIOnLaunch else {
             notifyUpdate()
+            return
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let self else { return }
+            // 开机自动登录后如果立刻锁屏，这时候建屏必然失败，等解锁再来
+            if self.gate.isSuspended {
+                self.queuePendingRestore()
+                Log.info("HiDPI: 启动时处于锁屏，等解锁后再恢复")
+                return
+            }
+            self.restoreEnabledUnits()
+        }
+    }
+
+    /// v1.0 只有一个全局「启动时恢复」开关，且只认领像素面积最大的一块屏。
+    /// 升级后改为按屏记录，这里把旧开关补记到同一块屏上，避免升级后突然什么都不恢复。
+    ///
+    /// 只做一次：补记完就清掉旧开关。否则用户把全部屏切回原生后，旧开关会让
+    /// 「启动时恢复」在下次开机时复活。
+    private func migrateLegacyPreferencesIfNeeded() {
+        guard Preferences.legacyRestoreFlag, Preferences.enabledIdentities.isEmpty else { return }
+        guard let legacy = physicalDisplays().max(by: { $0.pixelArea < $1.pixelArea }) else {
+            return
+        }
+        Preferences.setEnabled(true, for: legacy.identity)
+        Preferences.consumeLegacyRestoreFlag()
+        Log.info("HiDPI: 迁移旧版本偏好，把「启动时恢复」记到 %@ 上", legacy.name)
+    }
+
+    /// 只恢复上次选择过 HiDPI 的那几块屏
+    private func restoreEnabledUnits() {
+        for target in physicalDisplays() where Preferences.isEnabled(target.identity) {
+            apply(.hidpi, to: target, silentIfFailed: true)
+        }
+        notifyUpdate()
+    }
+
+    /// 把「本该恢复的屏」记进待办，解锁后再补上
+    private func queuePendingRestore() {
+        for target in physicalDisplays() where Preferences.isEnabled(target.identity) {
+            pendingStates[target.identity] = .hidpi
         }
     }
 
     // MARK: - 切换
 
-    func apply(_ newState: DisplayState, silentIfFailed: Bool = false) {
+    /// 对一块屏切换状态。identity 来自菜单摘要，屏可能已经拔掉。
+    func apply(_ newState: DisplayState, to identity: String, silentIfFailed: Bool = false) {
         guard !gate.isSuspended else {
-            // 睡眠 / 锁屏期间改显示配置不会真正生效，先记下来，解锁后再做
-            pendingRestore = (newState == .hidpi)
-            notifyUpdate()
-            return
-        }
-        guard !isWorking else { return }
-
-        // 已经是目标状态就直接忽略。这里以前写成 `|| newState == .hidpi`，
-        // 导致重复点「HiDPI」会把虚拟屏销毁重建一次 —— 每次都多一个显示器身份。
-        guard newState != state else {
+            // 睡眠 / 锁屏期间改显示配置不会真正生效，先记下来，解锁后再做。
+            // 选择同时落盘：中间若重启，这个决定不该丢。
+            pendingStates[identity] = newState
+            Preferences.setEnabled(newState == .hidpi, for: identity)
             notifyUpdate()
             return
         }
 
-        isWorking = true
-        defer { isWorking = false }
+        guard let target = physicalDisplay(for: identity) else {
+            // 这块屏已经不在线（菜单是上一秒构建的）：只落盘，等它回来再恢复
+            Preferences.setEnabled(newState == .hidpi, for: identity)
+            notifyUpdate()
+            return
+        }
+        apply(newState, to: target, silentIfFailed: silentIfFailed)
+    }
 
+    /// 逐块屏启用 / 关闭，已处于目标状态的直接跳过，保持幂等。
+    func applyToAll(_ newState: DisplayState) {
+        guard !gate.isSuspended else {
+            for target in physicalDisplays() {
+                pendingStates[target.identity] = newState
+                Preferences.setEnabled(newState == .hidpi, for: target.identity)
+            }
+            notifyUpdate()
+            return
+        }
+
+        for target in physicalDisplays() where currentState(of: target.identity) != newState {
+            apply(newState, to: target)
+        }
+        notifyUpdate()
+    }
+
+    private func currentState(of identity: String) -> DisplayState {
+        units[identity]?.state ?? .native
+    }
+
+    /// 单块屏的实际切换。已处于目标状态时不重建 ——
+    /// 重复点同一个菜单项会把虚拟屏销毁重建一次，每次都多一个显示器身份。
+    private func apply(_ newState: DisplayState,
+                       to target: PhysicalDisplay,
+                       silentIfFailed: Bool = false) {
         switch newState {
         case .native:
-            stopObserving()
-            activeUnit?.apply(.native)
+            guard let unit = units[target.identity] else {
+                Preferences.setEnabled(false, for: target.identity)
+                notifyUpdate()
+                return
+            }
+            unit.rebind(displayID: target.displayID)
+            guard unit.state != .native else {
+                notifyUpdate()
+                return
+            }
+            unit.apply(.native)
+            syncObservation()
             notifyUpdate()
+            // 虚拟屏释放后物理屏会自己回到桌面上，但落点由 WindowServer 决定。
+            // 等它回来再把主屏与左右顺序摆正。
+            scheduleArrange(delay: 1.5)
 
         case .hidpi:
-            let unit = ensureActiveUnit()
+            // 建屏之前桌面还是原生的：只有这一刻能读出用户真正的主屏是谁。
+            captureNativeLayoutIfNeeded()
+            let unit = unit(for: target)
+            guard unit.state != .hidpi else {
+                notifyUpdate()
+                return
+            }
             unit.apply(.hidpi, silentIfFailed: silentIfFailed)
             notifyUpdate()
         }
     }
 
-    /// 选出受管的物理屏单元。
-    ///
-    /// 单显示器版本：取像素面积最大的那块物理屏，排除本进程已创建的虚拟屏。
-    /// 已经为同一块屏建立过单元时复用它，避免把虚拟屏拆了重建（会多一个身份）。
-    private func ensureActiveUnit() -> DisplayUnit {
-        let target = pickPhysicalDisplay()
+    // MARK: - 桌面排列
 
-        if let unit = activeUnit, unit.identity == target.identity {
-            unit.rebind(displayID: target.displayID)
-            return unit
+    /// 记下原生状态下的主屏与左右顺序。
+    ///
+    /// 建立虚拟屏会把桌面重排一次，实测新接入的虚拟屏直接占住原点、把原来的主屏推到
+    /// 左边。用户看到的就是「主屏跳到另一块屏上」。所以启用之前必须先存一份：
+    /// 主屏是哪个身份，以及各屏从左到右排第几。
+    ///
+    /// 只在当前主屏是物理屏时记录。已经在 HiDPI 下时主屏是虚拟屏，此时记录会把
+    /// 虚拟屏的身份写进偏好，反而覆盖掉正确的答案。
+    private func captureNativeLayoutIfNeeded() {
+        // 必须「一块屏都没在跑虚拟屏」时才记录：「全部启用」是逐块处理的，
+        // 第一块建完屏之后桌面已经被重排过，此时再记就是把坏布局当成正确答案。
+        guard !units.values.contains(where: { $0.state == .hidpi || $0.bridge.isActive }) else {
+            return
+        }
+        let online = physicalDisplays()
+        guard !online.isEmpty else { return }
+
+        let mainID = CGMainDisplayID()
+        guard let mainPhysical = online.first(where: { $0.displayID == mainID }) else { return }
+
+        Preferences.mainDisplayIdentity = mainPhysical.identity
+        // 从左到右：以原生状态下各屏的横坐标为准
+        let order = online
+            .sorted { CGDisplayBounds($0.displayID).origin.x < CGDisplayBounds($1.displayID).origin.x }
+            .map(\.identity)
+        Preferences.layoutOrder = order
+        Log.info("HiDPI: 记录原生布局，主屏 %@，顺序 %@",
+                 mainPhysical.name, order.joined(separator: " → "))
+    }
+
+    /// 把桌面摆回用户原来的排列。
+    ///
+    /// 主屏那块屏放在原点，其余按记下的顺序依次向右排。这里只动镜像集合的主屏
+    /// （`CGDisplayMirrorsDisplay` 为 0 的那些），从属屏跟着主屏走，单独设原点会失败。
+    ///
+    /// 排布已经正确时直接返回：每次重排都会触发一轮显示配置回调，白动一次就是
+    /// 给自愈流程添噪音。
+    private func arrangeLayout() {
+        guard gate.allowsAction, !isArranging else { return }
+
+        let targets = layoutTargets()
+        guard !targets.isEmpty else { return }
+
+        var plan: [(id: CGDirectDisplayID, origin: CGPoint)] = []
+        var x: CGFloat = 0
+        for target in targets {
+            plan.append((target.displayID, CGPoint(x: x, y: 0)))
+            x += CGDisplayBounds(target.displayID).width
         }
 
-        // 换了屏：先释放旧单元的虚拟屏
-        activeUnit?.destroy()
+        let moved = plan.contains { entry in
+            let current = CGDisplayBounds(entry.id).origin
+            return abs(current.x - entry.origin.x) > 0.5 || abs(current.y - entry.origin.y) > 0.5
+        }
+        guard moved else { return }
+
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return }
+        isArranging = true
+
+        var failed = false
+        for entry in plan where CGConfigureDisplayOrigin(
+            config, entry.id, Int32(entry.origin.x), Int32(entry.origin.y)
+        ) != .success {
+            failed = true
+        }
+        let done = CGCompleteDisplayConfiguration(config, .forSession)
+        isArranging = false
+
+        guard failed == false, done == .success else {
+            Log.info("HiDPI: 桌面排列未能应用（配置失败）")
+            return
+        }
+        Log.info("HiDPI: 已按 %@ 排列桌面", targets.map(\.name).joined(separator: " → "))
+    }
+
+    private struct LayoutTarget {
+        let displayID: CGDirectDisplayID
+        let identity: String
+        let name: String
+    }
+
+    /// 参与排列的屏：所有镜像集合的主屏，按「主屏在前、其余按记录顺序」排好。
+    private func layoutTargets() -> [LayoutTarget] {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetOnlineDisplayList(count, &ids, &count)
+
+        // 虚拟屏 → 所属物理屏身份
+        var identityOfDisplay: [CGDirectDisplayID: String] = [:]
+        var nameOfDisplay: [CGDirectDisplayID: String] = [:]
+        for unit in units.values where unit.virtualDisplayID != kCGNullDirectDisplay {
+            identityOfDisplay[unit.virtualDisplayID] = unit.identity
+            nameOfDisplay[unit.virtualDisplayID] = Preferences.displayName(for: unit.identity)
+                ?? "显示器 \(unit.virtualDisplayID)"
+        }
+        // 处于 HiDPI 的单元，其物理屏是虚拟屏的从属屏，不参与排列。
+        //
+        // 不能只靠 `CGDisplayMirrorsDisplay` 判断：镜像刚建立或刚拆除的那一小段时间里，
+        // 从属关系还没反映到查询结果上，物理屏会短暂报 mirror=0，被误当成独立屏摆一次，
+        // 结果就是原点落到了从属屏身上、主屏又跑偏。自己的单元状态是确定的，用它。
+        let slaveIDs = Set(units.values.filter { $0.state == .hidpi }.map(\.displayID))
+
+        let names = screenNames()
+        for target in physicalDisplays() where !slaveIDs.contains(target.displayID) {
+            identityOfDisplay[target.displayID] = target.identity
+            nameOfDisplay[target.displayID] = target.name
+        }
+
+        let order = Preferences.layoutOrder
+        let mainIdentity = Preferences.mainDisplayIdentity
+        let currentMainID = CGMainDisplayID()
+
+        var targets: [LayoutTarget] = []
+        for id in ids {
+            // 从属屏跟着主屏走，不单独摆
+            guard CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay,
+                  !slaveIDs.contains(id) else { continue }
+            guard let identity = identityOfDisplay[id] else { continue }
+            targets.append(LayoutTarget(
+                displayID: id,
+                identity: identity,
+                name: names[id] ?? nameOfDisplay[id] ?? "显示器 \(id)"
+            ))
+        }
+
+        // 主屏排最前：优先用记下的身份，没有记录时尊重系统当前的主屏
+        let preferredMain = mainIdentity.flatMap { identity in
+            targets.first { $0.identity == identity }
+        } ?? targets.first { $0.displayID == currentMainID }
+
+        targets.sort { lhs, rhs in
+            if let preferredMain {
+                if lhs.displayID == preferredMain.displayID { return true }
+                if rhs.displayID == preferredMain.displayID { return false }
+            }
+            let l = order.firstIndex(of: lhs.identity) ?? Int.max
+            let r = order.firstIndex(of: rhs.identity) ?? Int.max
+            if l != r { return l < r }
+            return lhs.displayID < rhs.displayID
+        }
+        return targets
+    }
+
+    /// 去抖后重排。建屏、销毁、拔插都会连着触发好几次状态变化，
+    /// 每次都排一遍会互相打断，等它们落定再动一次就够。
+    private func scheduleArrange(delay: TimeInterval = 0.4) {
+        arrangeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.arrangeLayout()
+        }
+        arrangeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// 取这块屏的单元，没有就建一个。已有单元只更新 displayID（`rebind`），
+    /// 绝不为了刷新状态而销毁重建 —— 重建就是多一个显示器身份。
+    private func unit(for target: PhysicalDisplay) -> DisplayUnit {
+        if let existing = units[target.identity] {
+            existing.rebind(displayID: target.displayID)
+            return existing
+        }
 
         let unit = DisplayUnit(
             displayID: target.displayID,
             identity: target.identity,
+            salt: DisplayIdentity.salt(for: target.identity),
             framebufferSize: HiDPITarget.framebufferSize,
-            refreshRate: preferredRefreshRate,
+            refreshRate: resolvedRefreshRate(for: target.displayID, identity: target.identity),
             host: self
         )
-        activeUnit = unit
+        units[target.identity] = unit
+        Log.info("HiDPI: 新建显示单元 %@（盐值 %u，刷新率 %.0fHz）",
+                 target.name, unit.salt, unit.preferredRefreshRate)
         return unit
     }
 
-    /// 选中的物理屏标识与稳定身份
-    private struct PhysicalTarget {
+    // MARK: - 物理屏枚举
+
+    private struct PhysicalDisplay {
         let displayID: CGDirectDisplayID
         let identity: String
+        let name: String
+        let pixelArea: Int
     }
 
-    private func pickPhysicalDisplay() -> PhysicalTarget {
+    /// 全部在线物理屏，主屏排在最前。
+    ///
+    /// 排除本进程创建的虚拟屏，但**不**排除别人的镜像从属屏 —— 物理屏即使正作为
+    /// 镜像目标，也要能被识别成它自己，否则插拔后会找不到它。
+    ///
+    /// 必须在主线程调用（读 `NSScreen.screens`）。
+    private func physicalDisplays() -> [PhysicalDisplay] {
         var count: UInt32 = 0
-        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else {
-            return PhysicalTarget(displayID: kCGNullDirectDisplay, identity: "none")
-        }
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
         CGGetOnlineDisplayList(count, &ids, &count)
 
-        let virtualID = activeUnit?.bridge.displayID ?? kCGNullDirectDisplay
-        var best = kCGNullDirectDisplay
-        var bestArea: size_t = 0
-        for id in ids where id != virtualID {
-            let area = CGDisplayPixelsWide(id) * CGDisplayPixelsHigh(id)
-            if area > bestArea {
-                bestArea = area
-                best = id
-            }
+        let virtualIDs = Set(units.values.compactMap { unit -> CGDirectDisplayID? in
+            let id = unit.virtualDisplayID
+            return id == kCGNullDirectDisplay ? nil : id
+        })
+        let names = screenNames()
+        let mainID = CGMainDisplayID()
+
+        var result: [PhysicalDisplay] = []
+        for id in ids where id != kCGNullDirectDisplay && !virtualIDs.contains(id) {
+            let identity = Self.identity(of: id)
+            result.append(PhysicalDisplay(
+                displayID: id,
+                identity: identity,
+                name: resolvedName(of: id, identity: identity, screenNames: names),
+                pixelArea: CGDisplayPixelsWide(id) * CGDisplayPixelsHigh(id)
+            ))
         }
-        return PhysicalTarget(displayID: best, identity: Self.identity(of: best))
+
+        if let index = result.firstIndex(where: { $0.displayID == mainID }), index > 0 {
+            result.insert(result.remove(at: index), at: 0)
+        }
+        return result
+    }
+
+    private func physicalDisplay(for identity: String) -> PhysicalDisplay? {
+        physicalDisplays().first { $0.identity == identity }
+    }
+
+    /// 物理屏名字。当前能看到就用当前的并顺手记下来，看不到（物理屏正镜像到虚拟屏时
+    /// 不再是 `NSScreen`）就用上次记下的。
+    private func resolvedName(of displayID: CGDirectDisplayID,
+                              identity: String,
+                              screenNames: [CGDirectDisplayID: String]) -> String {
+        if let live = screenNames[displayID] {
+            if Preferences.displayName(for: identity) != live {
+                Preferences.setDisplayName(live, for: identity)
+            }
+            return live
+        }
+        return Preferences.displayName(for: identity) ?? "显示器 \(displayID)"
+    }
+
+    /// CGDirectDisplayID → 本地化的显示器名。
+    ///
+    /// `NSScreen.localizedName` 是系统里唯一带用户可读名称的来源，但它只按 NSScreen
+    /// 暴露，只能靠 NSScreenNumber 与 CGDirectDisplayID 对上。
+    private func screenNames() -> [CGDirectDisplayID: String] {
+        var map: [CGDirectDisplayID: String] = [:]
+        for screen in NSScreen.screens {
+            guard let number = screen.deviceDescription[
+                NSDeviceDescriptionKey("NSScreenNumber")
+            ] as? NSNumber else { continue }
+            map[CGDirectDisplayID(number.uint32Value)] = screen.localizedName
+        }
+        return map
     }
 
     /// 物理屏的稳定身份。
     ///
-    /// CGDirectDisplayID 在拔插后会变，UUID 不会。多屏上线后虚拟屏的 serialNum
-    /// 推导必须混入这个值，否则同尺寸的两块虚拟屏会撞身份。
+    /// CGDirectDisplayID 在拔插后会变，UUID 不会。虚拟屏的 serialNum 推导要混入它
+    /// （见 DisplayIdentity），否则同尺寸的两块虚拟屏会撞身份。
     static func identity(of displayID: CGDirectDisplayID) -> String {
-        guard displayID != kCGNullDirectDisplay,
-              let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue()
-        else {
-            return "none"
+        guard displayID != kCGNullDirectDisplay else { return "none" }
+        if let uuid = CGDisplayCreateUUIDFromDisplayID(displayID)?.takeRetainedValue() {
+            return CFUUIDCreateString(nil, uuid) as String
         }
-        return CFUUIDCreateString(nil, uuid) as String
+        // 拿不到 UUID 时退回 displayID：拔插后会变，但至少不会和别的屏撞键
+        return "display-\(displayID)"
     }
 
     // MARK: - 刷新率
 
-    /// 切换刷新率。
+    /// 切换某块屏的刷新率。
     ///
     /// 虚拟屏在跑就地重新 applySettings（不销毁、不换身份、不产生新 UUID / ICC）；
     /// 没在跑就只记下偏好，下次启用时生效。
     @discardableResult
-    func setRefreshRate(_ hz: Double) -> Bool {
+    func setRefreshRate(_ hz: Double, for identity: String) -> Bool {
         guard hz > 0 else { return false }
 
-        preferredRefreshRate = hz
-        Preferences.refreshRate = hz
-
-        guard let unit = activeUnit else {
+        guard let unit = units[identity] else {
+            // 这块屏还没启用过虚拟屏：只记偏好，启用时生效。
+            // 不为记一个偏好去建单元 —— 建单元意味着建虚拟屏。
+            Preferences.setRefreshRate(hz, for: identity)
             notifyUpdate()
             return true
         }
+        if let target = physicalDisplay(for: identity) {
+            unit.rebind(displayID: target.displayID)
+        }
         return unit.setRefreshRate(hz)
+    }
+
+    /// 这块屏该用哪一档刷新率。
+    ///
+    /// 优先级：用户显式选过的值 → 面板当前刷新率向下取最接近的档位。
+    /// 不能统一钉到最高档：60Hz 面板声明 144Hz 只会被系统拒绝或降级。
+    private func resolvedRefreshRate(for displayID: CGDirectDisplayID,
+                                     identity: String) -> Double {
+        if let stored = Preferences.refreshRate(for: identity) {
+            return stored
+        }
+        return Self.panelRefreshRate(displayID) ?? Preferences.fallbackRefreshRate
+    }
+
+    /// 物理屏当前刷新率，向下取到最近的可用档位。
+    private static func panelRefreshRate(_ displayID: CGDirectDisplayID) -> Double? {
+        guard displayID != kCGNullDirectDisplay,
+              let mode = CGDisplayCopyDisplayMode(displayID) else { return nil }
+        let current = mode.refreshRate
+        // 部分内建屏与可变刷新率模式会返回 0，这种情况交给调用方用保守档位
+        guard current > 0 else { return nil }
+
+        let candidates = RefreshRates.selectable.sorted(by: >)
+        return candidates.first { $0 <= current + 0.5 } ?? candidates.last
     }
 
     // MARK: - 电源 / 会话状态
@@ -362,32 +709,20 @@ final class VirtualDisplayController: DisplayUnitHost {
         gate.isSuspended = false
         gate.settleUntil = Date().addingTimeInterval(Self.wakeSettleWindow)
         probeInFlight = false
-        activeUnit?.resetRepairBudget()
+        // 所有屏一起清零：之前因连续失败停手的屏，在这里也重新获得一轮机会
+        for unit in units.values {
+            unit.resetRepairBudget()
+        }
 
         Log.info("HiDPI: 恢复自愈（%@），静默 %.0f 秒", reason, Self.wakeSettleWindow)
 
-        guard state == .hidpi else {
-            // 锁屏期间被搁置的恢复请求，现在补上
-            if pendingRestore {
-                pendingRestore = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + Self.wakeSettleWindow) { [weak self] in
-                    guard let self, !self.gate.isSuspended, self.state == .native else { return }
-                    self.apply(.hidpi, silentIfFailed: true)
-                }
-            }
-            return
-        }
+        // 锁屏期间被搁置的切换，现在补上
+        flushPendingStates()
 
-        // 之前在连续失败后停过手，这里重新给一轮机会
-        if !isObserving {
-            startObserving()
-            return
-        }
+        guard state == .hidpi else { return }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.wakeSettleWindow) { [weak self] in
-            guard let self, self.state == .hidpi, !self.gate.isSuspended else { return }
-            self.scheduleProbe()
-        }
+        syncObservation()
+        scheduleProbeAfterSettle()
     }
 
     /// 等解锁的兜底轮询：万一解锁通知没送达，也不会一直卡在暂停状态。
@@ -407,7 +742,44 @@ final class VirtualDisplayController: DisplayUnitHost {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
     }
 
+    /// 静默期结束后补一次探活。
+    ///
+    /// 静默期内的探活结论会被丢掉（`scheduleProbe` 直接返回），如果不补这一次，
+    /// 就要干等到 15 秒兜底巡检才发现问题。
+    private func scheduleProbeAfterSettle() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.wakeSettleWindow) { [weak self] in
+            guard let self, self.state == .hidpi, !self.gate.isSuspended else { return }
+            self.scheduleProbe()
+        }
+    }
+
+    /// 执行睡眠 / 锁屏期间被搁置的切换
+    private func flushPendingStates() {
+        guard !pendingStates.isEmpty else { return }
+        let targets = pendingStates
+        pendingStates.removeAll()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.wakeSettleWindow) { [weak self] in
+            guard let self, !self.gate.isSuspended else { return }
+            for (identity, state) in targets {
+                self.apply(state, to: identity, silentIfFailed: true)
+            }
+        }
+    }
+
     // MARK: - 事件驱动的自愈
+
+    /// 巡检开关。只要还有屏处于 HiDPI 且没有被停手，就需要盯着。
+    ///
+    /// 多屏下不能用「总体状态」代替：总体仍是 HiDPI 时，停手的那块屏不该继续被探活，
+    /// 而另一块屏必须继续被照顾。
+    private func syncObservation() {
+        if units.values.contains(where: { $0.state == .hidpi && !$0.isHalted }) {
+            startObserving()
+        } else {
+            stopObserving()
+        }
+    }
 
     /// 开始监听显示拓扑变化。以前是每 2.5 秒 fork 一个子进程去探活（还会阻塞主线程），
     /// 现在改成事件驱动 + 低频兜底，空闲时几乎不花 CPU。
@@ -458,58 +830,103 @@ final class VirtualDisplayController: DisplayUnitHost {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.reconfigureDebounce, execute: work)
     }
 
-    /// 在后台线程 fork 探活子进程，结果回主线程处理。
+    /// 在后台线程 fork 探活子进程，一次拿到全部在线显示器的快照，
+    /// 再按屏把结论路由给各单元。
     private func scheduleProbe() {
-        guard state == .hidpi, let unit = activeUnit,
-              !probeInFlight, !gate.isSuspended else { return }
+        // 拔插后 displayID 会变，先把单元里的旧值对齐，否则镜像和探活会落到已消失的显示器上
+        rebindUnits()
+
+        let targets = units.values.filter { $0.state == .hidpi && !$0.isHalted }
+        guard !targets.isEmpty, !probeInFlight, !gate.isSuspended, gate.allowsAction else {
+            return
+        }
         probeInFlight = true
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let result = Probe.run()
+            let snapshot = Probe.run()
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.probeInFlight = false
-                guard self.gate.allowsAction, self.activeUnit === unit else { return }
-                // 探活失败（子进程没起来）不当作故障，下个周期再看
-                guard let result else { return }
-                unit.handleProbe(result)
+                guard self.gate.allowsAction else { return }
+                // 探活失败（子进程没起来 / 输出不可用）不当作故障，下个周期再看
+                guard let snapshot else { return }
+                // 全部屏都睡着了：此时拓扑是「正在收摊」的中间态，谁都不必处理
+                guard !snapshot.allAsleep else { return }
+
+                for unit in targets {
+                    // 期间可能被用户切回原生、被停手，或单元的 displayID 刚被 rebind
+                    guard self.units[unit.identity] === unit,
+                          unit.state == .hidpi, !unit.isHalted else { continue }
+                    unit.handleProbe(unit.probeResult(in: snapshot))
+                }
             }
+        }
+    }
+
+    private func rebindUnits() {
+        let targets = physicalDisplays()
+        for target in targets {
+            units[target.identity]?.rebind(displayID: target.displayID)
+        }
+        pruneDetachedUnits(onlineIdentities: Set(targets.map(\.identity)))
+    }
+
+    /// 已经拔掉、虚拟屏也释放完的单元没有保留价值。
+    ///
+    /// 留着它还有害处：系统会回收 CGDirectDisplayID，那块屏再插回来（或换一块屏）
+    /// 可能拿到同一个 ID，残留单元就会把别人的屏镜像到自己身上。
+    private func pruneDetachedUnits(onlineIdentities: Set<String>) {
+        let stale = units
+            .filter { identity, unit in
+                !onlineIdentities.contains(identity)
+                    && unit.state == .native
+                    && !unit.bridge.isActive
+            }
+            .map(\.key)
+        for identity in stale {
+            units.removeValue(forKey: identity)
         }
     }
 
     // MARK: - DisplayUnitHost
 
     func unitDidUpdate(_ unit: DisplayUnit) {
+        syncObservation()
         notifyUpdate()
+        // 建屏、建镜像、销毁虚拟屏都会走到这里。镜像建立之后桌面可能被重排过，
+        // 检查一次位置；已正确时 arrangeLayout 自己会返回。
+        if unit.state == .hidpi || !unit.bridge.isActive {
+            scheduleArrange()
+        }
     }
 
     func unit(_ unit: DisplayUnit, didFailWith message: String) {
         lastError = message
-        delegate?.displayController(self, didFailWith: message)
+        delegate?.displayController(self, didFailWith: message, identity: unit.identity)
     }
 
     func unitDidExhaustRepairBudget(_ unit: DisplayUnit, message: String) {
-        // 停手时把预算清零并重新给用户一个干净的重试机会：
-        // 用户手动切回 2K 再启用，或唤醒之后，都从零开始计数。
-        unit.resetRepairBudget()
-        stopObserving()
+        // 只让这块屏停手：另一块屏的虚拟屏可能好好的，没必要陪它一起放弃。
+        // 预算在 haltAutoRepair 里清零，用户手动重试或唤醒后重新计数。
+        unit.haltAutoRepair()
+        syncObservation()
         lastError = message
-        delegate?.displayController(self, didFailWith: message)
+        delegate?.displayController(self, didFailWith: message, identity: unit.identity)
     }
 
     func unitDidDetectNoPhysicalDisplay(_ unit: DisplayUnit) {
-        // 只剩虚拟屏自己 = 外接屏没插。停止巡检并释放虚拟屏。
-        stopObserving()
+        // 只剩虚拟屏自己 = 外接屏没插。这块屏的单元就地停用，其余屏照常。
+        syncObservation()
         notifyUpdate()
     }
 
     func unitNeedsObservationStart(_ unit: DisplayUnit) {
-        startObserving()
+        syncObservation()
     }
 
     func unitNeedsQuickRecheck(_ unit: DisplayUnit, delay: TimeInterval) {
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, self.activeUnit === unit else { return }
+            guard let self, self.units[unit.identity] === unit else { return }
             self.scheduleProbe()
         }
     }
@@ -520,35 +937,88 @@ final class VirtualDisplayController: DisplayUnitHost {
         delegate?.displayControllerDidUpdate(self)
     }
 
-    /// 退出前清理，让屏幕立刻回到原生
+    /// 退出前清理，让所有显示器立刻回到原生
     func shutdown() {
         stopObserving()
-        activeUnit?.destroy()
-    }
-
-    /// 供菜单展示：当前使用的显示器身份号
-    var serialNumForDisplay: UInt32 {
-        activeUnit?.bridge.currentSerialNum ?? 0
+        for unit in units.values {
+            unit.destroy()
+        }
+        units.removeAll()
     }
 }
 
-// MARK: - 探活子进程
+// MARK: - 探活快照
 
 enum ProbeResult {
-    case ok         // 镜像关系正确，帧缓冲是 2 倍逻辑分辨率
-    case notHiDPI   // 虚拟屏在，但掉进了 1:1 模式（缩放丢了）
-    case mirrorBroken // HiDPI 正常，但不是镜像关系（镜像被摘掉 / 被改成扩展）
-    case idle       // 只有虚拟屏自己，外接屏没插
-    case asleep     // 显示器睡着了（合盖 / 显示休眠），拓扑暂时不可信
-    case failed     // 查询失败
+    case ok           // 镜像关系正确，帧缓冲是 2 倍逻辑分辨率
+    case notHiDPI     // 虚拟屏在，但掉进了 1:1 模式（缩放丢了）
+    case mirrorBroken // HiDPI 正常（或虚拟屏不在），但不是镜像关系
+    case idle         // 物理屏不在线，只剩虚拟屏自己
+    case asleep       // 显示器睡着了（合盖 / 显示休眠），拓扑暂时不可信
+    case failed       // 查询失败
+}
+
+/// `--check` 子进程输出的一行：一块在线显示器的结构化快照。
+struct ProbeDisplay {
+    let id: CGDirectDisplayID
+    let pixelW: Int
+    let pixelH: Int
+    let pointW: Int
+    let pointH: Int
+    /// 镜像主屏的 displayID，0（kCGNullDirectDisplay）表示不是镜像从属
+    let mirror: CGDirectDisplayID
+    let asleep: Bool
+}
+
+/// 一次探活的完整快照。
+///
+/// 判定逻辑从子进程搬到了这里：子进程只负责如实报告拓扑，怎么解读由控制器按屏决定 ——
+/// 一屏一个结论，不能再用一个全局的 ok / broken 汇总。
+struct ProbeSnapshot {
+    let displays: [ProbeDisplay]
+    /// 子进程判定「全部显示器都睡着了」。此时任何拓扑结论都不可信。
+    let allAsleep: Bool
+
+    func display(_ id: CGDirectDisplayID) -> ProbeDisplay? {
+        displays.first { $0.id == id }
+    }
+
+    /// 一块屏的结论。判定顺序即优先级：物理屏睡着时拓扑不可信，先认这一项；
+    /// 物理屏根本不在快照里说明它被拔了，不该再往下判虚拟屏。
+    func verdict(physicalID: CGDirectDisplayID,
+                 virtualID: CGDirectDisplayID,
+                 framebuffer: CGSize) -> ProbeResult {
+        if let physical = display(physicalID), physical.asleep {
+            return .asleep
+        }
+        guard display(physicalID) != nil else { return .idle }
+        guard virtualID != kCGNullDirectDisplay, let virtual = display(virtualID) else {
+            return .mirrorBroken
+        }
+
+        let isHiDPI = virtual.pointW * 2 == virtual.pixelW && virtual.pointH * 2 == virtual.pixelH
+        let sizeMatches = virtual.pixelW == Int(framebuffer.width)
+            && virtual.pixelH == Int(framebuffer.height)
+
+        // 帧缓冲尺寸对了但不是 2 倍逻辑尺寸 = 这个身份被系统降级成 1:1，缩放丢了
+        if sizeMatches && !isHiDPI {
+            return .notHiDPI
+        }
+        // 真 HiDPI 的判据是「帧缓冲 = 2 倍逻辑尺寸」，同时物理屏必须镜像到这块虚拟屏
+        if isHiDPI && display(physicalID)?.mirror == virtual.id {
+            return .ok
+        }
+        return .mirrorBroken
+    }
 }
 
 enum Probe {
-    /// 在**独立子进程**里查询真实显示拓扑。
+    /// 在**独立子进程**里查询真实显示拓扑，解析成结构化快照。
     /// 本进程的 CG 连接在别人改过配置后会读到过期值，不可信。
     ///
     /// 调用方必须在后台线程调用（内部会阻塞等待子进程）。
-    static func run() -> ProbeResult? {
+    /// 返回 nil 表示这一轮结论不可用，调用方应原样丢弃，不要当成故障。
+    static func run() -> ProbeSnapshot? {
         guard let exe = Bundle.main.executablePath else { return nil }
 
         let process = Process()
@@ -593,74 +1063,104 @@ enum Probe {
         let data = buffer
         lock.unlock()
 
-        guard let output = String(data: data, encoding: .utf8) else { return .failed }
-        if output.hasPrefix("ok")         { return .ok }
-        if output.hasPrefix("asleep")     { return .asleep }
-        if output.hasPrefix("idle")       { return .idle }
-        if output.hasPrefix("nothidpi")   { return .notHiDPI }
-        if output.hasPrefix("broken")     { return .mirrorBroken }
-        return .failed
+        guard let output = String(data: data, encoding: .utf8) else { return nil }
+        return parse(output)
+    }
+
+    /// 解析子进程输出。每块在线显示器一行：
+    ///
+    /// ```
+    /// display 1 px=3840x2160 pt=1920x1080 mirror=0 asleep=0
+    /// display 3 px=2560x1440 pt=2560x1440 mirror=1 asleep=0
+    /// ```
+    ///
+    /// 全部睡着时末尾另有一行 `asleep`。
+    static func parse(_ output: String) -> ProbeSnapshot? {
+        var displays: [ProbeDisplay] = []
+        var allAsleep = false
+
+        for raw in output.split(separator: "\n") {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line == "asleep" {
+                allAsleep = true
+                continue
+            }
+            if let display = parseDisplay(line) {
+                displays.append(display)
+            }
+        }
+
+        // 一行都没解析出来说明子进程没拿到拓扑（或输出被截断）。这时候若把它当作
+        // 「所有屏都不在快照里」，每块屏都会被判成 .idle 而拆掉虚拟屏，代价太大。
+        guard !displays.isEmpty else { return nil }
+        return ProbeSnapshot(displays: displays, allAsleep: allAsleep)
+    }
+
+    private static func parseDisplay(_ line: String) -> ProbeDisplay? {
+        let tokens = line.split(separator: " ").map(String.init)
+        guard tokens.count >= 2, tokens[0] == "display",
+              let id = CGDirectDisplayID(tokens[1]) else { return nil }
+
+        func value(_ key: String) -> String? {
+            let prefix = key + "="
+            guard let token = tokens.first(where: { $0.hasPrefix(prefix) }) else { return nil }
+            return String(token.dropFirst(prefix.count))
+        }
+
+        func size(_ key: String) -> (Int, Int)? {
+            guard let raw = value(key) else { return nil }
+            let parts = raw.split(separator: "x")
+            guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]) else { return nil }
+            return (w, h)
+        }
+
+        guard let px = size("px"), let pt = size("pt"),
+              let mirrorRaw = value("mirror"),
+              let mirror = CGDirectDisplayID(mirrorRaw) else { return nil }
+
+        return ProbeDisplay(
+            id: id,
+            pixelW: px.0, pixelH: px.1,
+            pointW: pt.0, pointH: pt.1,
+            mirror: mirror,
+            asleep: value("asleep") == "1"
+        )
     }
 
     /// 子进程入口。返回进程退出码。
+    ///
+    /// 只如实报告拓扑，不做判断 —— 判断要按屏来做，那是控制器的活。
     static func checkAndExit() -> Int32 {
         var count: UInt32 = 0
         guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else {
-            print("broken reason=nodisplay")
+            // 一块屏都看不到：不输出任何行，父进程会把这一轮当成失败丢弃
             return 0
         }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
         CGGetOnlineDisplayList(count, &ids, &count)
 
-        // 显示器睡着了：合盖 / 显示休眠时拓扑会短暂「只剩一块」甚至看不到，
-        // 这时任何结论都是错的，直接告诉调用方「别判断」。
         var anyAwake = false
-        for id in ids where CGDisplayIsAsleep(id) == 0 {
-            anyAwake = true
+        for id in ids {
+            let asleep = CGDisplayIsAsleep(id) != 0
+            if !asleep { anyAwake = true }
+
+            // 模式读不到时尺寸补 0，但这一行照样输出：父进程靠「有没有这一行」
+            // 判断屏在不在线，尺寸只用来判断 HiDPI 是否被降级。
+            let mode = CGDisplayCopyDisplayMode(id)
+            let pxW = mode?.pixelWidth ?? 0
+            let pxH = mode?.pixelHeight ?? 0
+            let ptW = mode?.width ?? 0
+            let ptH = mode?.height ?? 0
+            let mirror = CGDisplayMirrorsDisplay(id)
+
+            print("display \(id) px=\(pxW)x\(pxH) pt=\(ptW)x\(ptH)"
+                  + " mirror=\(mirror) asleep=\(asleep ? 1 : 0)")
         }
+
+        // 显示器睡着了：合盖 / 显示休眠时拓扑会短暂「只剩一块」甚至看不到，
+        // 这时任何结论都是错的，额外打一行告诉调用方「别判断」。
         if !anyAwake {
             print("asleep")
-            return 0
-        }
-
-        // 只剩虚拟屏自己 = 外接屏没插
-        if count <= 1 {
-            print("idle")
-            return 0
-        }
-
-        let wantW = Int(HiDPITarget.framebufferSize.width)
-        let wantH = Int(HiDPITarget.framebufferSize.height)
-
-        var good = false       // 镜像 + HiDPI 都对
-        var scaleLost = false  // 帧缓冲尺寸对，但掉进了 1:1 模式
-        var topo = ""
-
-        for id in ids {
-            let master = CGDisplayMirrorsDisplay(id)
-            guard let mode = CGDisplayCopyDisplayMode(id) else { continue }
-            let pxW = mode.pixelWidth
-            let pxH = mode.pixelHeight
-            let ptW = mode.width
-            let ptH = mode.height
-            topo += "#\(id):\(pxW)x\(pxH)/\(ptW)x\(ptH)(m=\(master)) "
-
-            // 真 HiDPI 的判据：帧缓冲 = 2 倍逻辑尺寸
-            let isHiDPI = pxW == wantW && pxH == wantH && ptW * 2 == pxW && ptH * 2 == pxH
-            if isHiDPI {
-                if master != kCGNullDirectDisplay { good = true }
-            } else if pxW == wantW && pxH == wantH {
-                // 尺寸对但缩放不对 = 这个显示器身份被系统降级成 1:1 了
-                scaleLost = true
-            }
-        }
-
-        if good {
-            print("ok")
-        } else if scaleLost {
-            print("nothidpi \(topo)")
-        } else {
-            print("broken \(topo)")
         }
         return 0
     }

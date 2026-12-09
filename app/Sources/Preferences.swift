@@ -1,37 +1,126 @@
 import Foundation
 
+/// 偏好设置。多显示器之后，「刷新率」「是否启用 HiDPI」这两类都对单块屏有意义，
+/// 因此按物理屏身份（UUID 字符串）分别持久化，键名形如 `refreshRate.<uuid>`。
+///
+/// 身份不能换成 CGDirectDisplayID：拔插一次就变，偏好会跟着丢。
 enum Preferences {
-    private static let restoreKey = "restoreHiDPIOnLaunch"
+    private static let legacyRestoreKey = "restoreHiDPIOnLaunch"
     private static let everEnabledKey = "hasEverEnabledHiDPI"
-    private static let refreshRateKey = "refreshRate"
+    private static let refreshRatePrefix = "refreshRate."
+    private static let enabledPrefix = "enabled."
+    private static let namePrefix = "displayName."
+    private static let mainIdentityKey = "mainDisplayIdentity"
+    private static let layoutOrderKey = "layoutOrder"
     private static let domainName = "local.hidpi4k"
 
-    /// 默认刷新率：面板原生 144Hz，实测与物理屏完全一致
-    static let defaultRefreshRate: Double = 144
+    /// 面板刷新率读不出来时用的保守档位。
+    /// 早期默认值是 144（按开发机面板定的），多屏下不能拿它当所有屏的默认档。
+    static let fallbackRefreshRate: Double = 60
 
-    private static var store: UserDefaults {
+    /// 偏好域。盐值分配需要扫描全部键，因此暴露出去。
+    static var store: UserDefaults {
         UserDefaults(suiteName: domainName) ?? .standard
     }
 
-    /// 下次启动是否自动恢复 HiDPI
+    // MARK: - 按显示器身份
+
+    /// 这块屏上次是否处于 HiDPI。启动恢复时只恢复这些屏。
+    static func isEnabled(_ identity: String) -> Bool {
+        store.bool(forKey: enabledPrefix + identity)
+    }
+
+    static func setEnabled(_ enabled: Bool, for identity: String) {
+        store.set(enabled, forKey: enabledPrefix + identity)
+    }
+
+    /// 所有选择过 HiDPI 的显示器身份。
+    static var enabledIdentities: [String] {
+        store.dictionaryRepresentation().keys
+            .filter { $0.hasPrefix(enabledPrefix) }
+            .filter { store.bool(forKey: $0) }
+            .map { String($0.dropFirst(enabledPrefix.count)) }
+    }
+
+    /// 启动时是否恢复 HiDPI。语义是「有任一块屏选择过 HiDPI」，因此由按屏记录推导，
+    /// 不再单独存一个开关 —— 否则会出现「开关是开着的，但没有屏该恢复」的状态。
     static var restoreHiDPIOnLaunch: Bool {
-        get { store.bool(forKey: restoreKey) }
-        set { store.set(newValue, forKey: restoreKey) }
+        !enabledIdentities.isEmpty
+    }
+
+    // MARK: - 刷新率
+
+    /// 这块屏选定的刷新率。从未设置过时返回 nil，由调用方按面板当前刷新率推导档位。
+    static func refreshRate(for identity: String) -> Double? {
+        let hz = store.double(forKey: refreshRatePrefix + identity)
+        return hz > 0 ? hz : nil
+    }
+
+    static func setRefreshRate(_ hz: Double, for identity: String) {
+        store.set(hz, forKey: refreshRatePrefix + identity)
+    }
+
+    // MARK: - 显示器名称
+
+    /// 这块屏上次已知的名字。
+    ///
+    /// 需要缓存的原因：物理屏镜像到虚拟屏之后就不再是 `NSScreen`，而显示器名只有
+    /// `NSScreen.localizedName` 一个来源。不缓存的话，HiDPI 一开菜单里就只剩
+    /// 「显示器 3」这类编号，用户分不清哪块是哪块。
+    static func displayName(for identity: String) -> String? {
+        let name = store.string(forKey: namePrefix + identity)
+        return (name?.isEmpty ?? true) ? nil : name
+    }
+
+    static func setDisplayName(_ name: String, for identity: String) {
+        store.set(name, forKey: namePrefix + identity)
+    }
+
+    // MARK: - 桌面布局
+
+    /// 应该作为主屏的那块物理屏身份。
+    ///
+    /// 建立虚拟屏后 WindowServer 会重新排一次桌面，谁也没规定主屏还是原来那块 ——
+    /// 实测新接入的虚拟屏会占住原点，原来的主屏被推到左边。因此必须在启用前
+    /// 记下原生状态下的主屏是谁，镜像建好后再按这个身份把原点摆回去。
+    static var mainDisplayIdentity: String? {
+        get {
+            let value = store.string(forKey: mainIdentityKey)
+            return (value?.isEmpty ?? true) ? nil : value
+        }
+        set {
+            if let newValue {
+                store.set(newValue, forKey: mainIdentityKey)
+            } else {
+                store.removeObject(forKey: mainIdentityKey)
+            }
+        }
+    }
+
+    /// 原生状态下的左右顺序（左到右的物理屏身份列表）。
+    ///
+    /// 只记住主屏不够：其他屏回到哪个位置同样要按用户的排列来，不能按创建顺序随手摆。
+    static var layoutOrder: [String] {
+        get { store.stringArray(forKey: layoutOrderKey) ?? [] }
+        set { store.set(newValue, forKey: layoutOrderKey) }
+    }
+
+    // MARK: - 旧版本遗留
+
+    /// v1.0 存的是全局开关。升级后要把它补记到具体某块屏上，之后即可丢弃。
+    static var legacyRestoreFlag: Bool {
+        store.bool(forKey: legacyRestoreKey)
+    }
+
+    /// 迁移只能做一次：不清掉的话，用户把全部屏切回原生后旧开关又会让启动恢复重新生效。
+    static func consumeLegacyRestoreFlag() {
+        store.set(false, forKey: legacyRestoreKey)
     }
 
     /// 是否曾经成功启用过 HiDPI（用于判断「深度卸载」时的提示措辞）
     static var hasEverEnabledHiDPI: Bool {
         get { store.bool(forKey: everEnabledKey) }
         set { store.set(newValue, forKey: everEnabledKey) }
-    }
-
-    /// 虚拟屏刷新率。没存过就返回默认值。
-    static var refreshRate: Double {
-        get {
-            let v = store.double(forKey: refreshRateKey)
-            return v > 0 ? v : defaultRefreshRate
-        }
-        set { store.set(newValue, forKey: refreshRateKey) }
     }
 
     /// 删除全部偏好（深度卸载用）

@@ -1,5 +1,21 @@
 import AppKit
 
+/// 菜单项携带的动作参数。
+///
+/// 每块屏一个子菜单，因此动作必须自带「哪块屏」。identity 是物理屏 UUID 字符串，
+/// 菜单每次打开都按当时的 online 列表重建，靠它在控制器里定位单元。
+private final class ScreenMenuTarget: NSObject {
+    let identity: String
+    let state: DisplayState?
+    let hz: Double?
+
+    init(identity: String, state: DisplayState? = nil, hz: Double? = nil) {
+        self.identity = identity
+        self.state = state
+        self.hz = hz
+    }
+}
+
 final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControllerDelegate {
 
     private let statusItem: NSStatusItem
@@ -7,16 +23,13 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
     private let controller: VirtualDisplayController
     private let helpWindow = HelpWindowController()
 
-    private let nativeItem = NSMenuItem(title: DisplayState.native.label,
-                                        action: #selector(selectNative), keyEquivalent: "")
-    private let hidpiItem = NSMenuItem(title: DisplayState.hidpi.label,
-                                       action: #selector(selectHiDPI), keyEquivalent: "")
-    private let statusItemRow = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let statusRow = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let cleanupItem = NSMenuItem(title: "", action: #selector(runCleanup), keyEquivalent: "")
+    private let lockItem = NSMenuItem(title: "", action: #selector(lockColorProfiles), keyEquivalent: "")
 
-    private let refreshHeader = NSMenuItem(title: "刷新率", action: nil, keyEquivalent: "")
-    /// 刷新率档位项，建好后复用（菜单开关时只改选中态）
-    private var refreshItems: [(hz: Double, item: NSMenuItem)] = []
+    /// 同一块屏的同一类错误只报一次，避免一次拓扑抖动连弹好几个 NSAlert。
+    /// 这块屏切回原生（用户主动放弃）时清空对应记录。
+    private var reportedFailures: [String: String] = [:]
 
     init(controller: VirtualDisplayController) {
         self.controller = controller
@@ -24,7 +37,6 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         super.init()
 
         controller.delegate = self
-        buildMenu()
 
         if let button = statusItem.button {
             button.image = Self.statusImage(active: false)
@@ -32,49 +44,75 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         }
         statusItem.menu = menu
         menu.delegate = self
+        menu.autoenablesItems = false
 
-        refresh()
+        // 先建一次，别让第一次点击落到空菜单上
+        let summaries = controller.displaySummaries
+        buildMenu(summaries)
+        refresh(summaries)
         controller.start()
     }
 
     // MARK: - 菜单构建
 
-    private func buildMenu() {
+    /// 显示器会插拔，因此每次打开都整体重建 —— 包括每块屏的分辨率 / 刷新率子菜单。
+    /// 重建时顺带对齐一次状态行与图标。
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        let summaries = controller.displaySummaries
+        buildMenu(summaries)
+        refresh(summaries)
+    }
+
+    private func buildMenu(_ summaries: [DisplaySummary]) {
+        menu.removeAllItems()
         menu.autoenablesItems = false
 
-        nativeItem.target = self
-        hidpiItem.target = self
-
-        let resolutionHeader = NSMenuItem(title: "分辨率", action: nil, keyEquivalent: "")
-        resolutionHeader.isEnabled = false
-        menu.addItem(resolutionHeader)
-        menu.addItem(nativeItem)
-        menu.addItem(hidpiItem)
-
+        statusRow.isEnabled = false
+        menu.addItem(statusRow)
         menu.addItem(.separator())
 
-        // 刷新率：放在分辨率下面、状态行上面
-        refreshHeader.isEnabled = false
-        menu.addItem(refreshHeader)
-        for hz in RefreshRates.selectable {
-            let item = NSMenuItem(title: "\(Int(hz)) Hz",
-                                  action: #selector(selectRefreshRate(_:)),
-                                  keyEquivalent: "")
-            item.target = self
-            item.representedObject = NSNumber(value: hz)
-            refreshItems.append((hz, item))
-            menu.addItem(item)
+        let header = NSMenuItem(title: "显示器", action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+
+        if summaries.isEmpty {
+            let empty = NSMenuItem(title: "未检测到显示器", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            menu.addItem(empty)
+        }
+        for summary in summaries {
+            let parent = NSMenuItem(title: summary.name, action: nil, keyEquivalent: "")
+            parent.submenu = screenSubmenu(for: summary)
+            menu.addItem(parent)
         }
 
         menu.addItem(.separator())
 
-        statusItemRow.isEnabled = false
-        menu.addItem(statusItemRow)
+        let enableAll = NSMenuItem(title: "全部启用 HiDPI",
+                                   action: #selector(enableAllHiDPI), keyEquivalent: "")
+        enableAll.target = self
+        // 已全部处于目标状态的整项置灰，避免点了没反应
+        enableAll.isEnabled = summaries.contains { $0.state != .hidpi }
+        menu.addItem(enableAll)
 
-        // 只在检测到 ColorSync 残留文件时出现
+        let disableAll = NSMenuItem(title: "全部切回原生",
+                                    action: #selector(disableAllHiDPI), keyEquivalent: "")
+        disableAll.target = self
+        disableAll.isEnabled = summaries.contains { $0.state == .hidpi }
+        menu.addItem(disableAll)
+
+        menu.addItem(.separator())
+
         cleanupItem.target = self
-        cleanupItem.isHidden = true
+        refreshCleanupState()
         menu.addItem(cleanupItem)
+
+        lockItem.target = self
+        // 锁定的后果必须写在用户看得到的地方：它会阻止系统之后写入这些描述文件
+        lockItem.toolTip = "锁定后系统无法再写入这些描述文件；做硬件校色前需要先手动解锁"
+            + "（sudo chflags nouchg /Library/ColorSync/Profiles/Displays/*.icc）。"
+        refreshLockState()
+        menu.addItem(lockItem)
 
         menu.addItem(.separator())
 
@@ -82,17 +120,47 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         helpItem.target = self
         menu.addItem(helpItem)
 
-        let uninstallItem = NSMenuItem(title: "深度卸载…", action: #selector(deepUninstall), keyEquivalent: "")
+        let uninstallItem = NSMenuItem(title: "深度卸载…",
+                                       action: #selector(deepUninstall), keyEquivalent: "")
         uninstallItem.target = self
         menu.addItem(uninstallItem)
     }
 
-    // MARK: - 状态刷新
+    /// 单块屏的子菜单：分辨率互斥勾选 + 刷新率互斥勾选。
+    private func screenSubmenu(for summary: DisplaySummary) -> NSMenu {
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
 
-    func menuWillOpen(_ menu: NSMenu) {
-        refresh()
-        refreshCleanupState()
+        for state in [DisplayState.native, .hidpi] {
+            let item = NSMenuItem(title: state.label,
+                                  action: #selector(selectState(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = ScreenMenuTarget(identity: summary.identity, state: state)
+            item.state = summary.state == state ? .on : .off
+            submenu.addItem(item)
+        }
+
+        submenu.addItem(.separator())
+
+        // 虚拟屏在跑时按实测刷新率打勾，否则按待生效的档位打勾
+        let activeRate = summary.state == .hidpi && summary.refreshRate > 0
+            ? summary.refreshRate
+            : summary.preferredRefreshRate
+
+        for hz in RefreshRates.selectable {
+            let item = NSMenuItem(title: RefreshRates.label(hz),
+                                  action: #selector(selectRefreshRate(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = ScreenMenuTarget(identity: summary.identity, hz: hz)
+            item.state = abs(hz - activeRate) < 0.5 ? .on : .off
+            // 未启用虚拟屏时仍可点：只记下偏好，启用时生效
+            submenu.addItem(item)
+        }
+
+        return submenu
     }
+
+    // MARK: - 状态刷新
 
     /// 目录扫描只在菜单打开时做，避免每次状态刷新都读磁盘。
     private func refreshCleanupState() {
@@ -105,69 +173,85 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         }
     }
 
+    /// 存在未冻结的 ICC 时才显示这一项。
+    ///
+    /// 背景：colorsyncd 会周期性重建 `/Library/ColorSync/Profiles/Displays/*.icc`，
+    /// 双外接屏下这个过程会持续唤醒 colorsync.useragent 占满一个核。
+    /// 把文件设为 uchg 是唯一在本机止住这个循环的办法。
+    private func refreshLockState() {
+        let unlocked = ColorSyncHygiene.unlockedProfileCount()
+        lockItem.isHidden = unlocked == 0
+        lockItem.isEnabled = unlocked > 0
+        if unlocked > 0 {
+            lockItem.title = "锁定 \(unlocked) 个未冻结的色彩描述文件…"
+        }
+    }
+
     private func refresh() {
-        let isHiDPI = controller.state == .hidpi
+        refresh(controller.displaySummaries)
+    }
 
-        nativeItem.state = isHiDPI ? .off : .on
-        hidpiItem.state = isHiDPI ? .on : .off
+    private func refresh(_ summaries: [DisplaySummary]) {
+        let running = summaries.filter { $0.state == .hidpi }
 
-        // 状态行：跑起来时显示实测刷新率，否则显示待生效的档位
-        if isHiDPI {
-            let actual = controller.refreshRate
-            let wanted = controller.preferredRefreshRate
-            if actual > 0 && abs(actual - wanted) > 0.5 {
-                statusItemRow.title = String(format: "虚拟屏幕：运行中 · %.0fHz（目标 %.0fHz）", actual, wanted)
-            } else if actual > 0 {
-                statusItemRow.title = String(format: "虚拟屏幕：运行中 · %.0fHz", actual)
-            } else {
-                // 读不到实测值时不要留空，直接报目标档位
-                statusItemRow.title = String(format: "虚拟屏幕：运行中 · %.0fHz", wanted)
-            }
-        } else {
-            statusItemRow.title = String(format: "虚拟屏幕：未启用 · 启用后 %.0fHz", controller.preferredRefreshRate)
+        updateStatusRow(running)
+
+        // 状态栏图标只要任一块屏 HiDPI 生效就带小圆点
+        statusItem.button?.image = Self.statusImage(active: !running.isEmpty)
+        statusItem.button?.toolTip = running.isEmpty
+            ? "HiDPI — 未启用"
+            : "HiDPI — \(running.count) 块屏运行中：" + running.map(\.name).joined(separator: " / ")
+
+        clearRecoveredFailures(summaries)
+    }
+
+    /// 状态行汇总：块数 + 每块的实测档位
+    private func updateStatusRow(_ running: [DisplaySummary]) {
+        guard !running.isEmpty else {
+            statusRow.title = "虚拟屏幕：未启用"
+            return
         }
+        let rates = running
+            .map { $0.refreshRate > 0 ? $0.refreshRate : $0.preferredRefreshRate }
+            .map { String(format: "%.0fHz", $0) }
+            .joined(separator: " / ")
+        statusRow.title = "虚拟屏幕：运行中 · \(running.count) 块屏 · \(rates)"
+    }
 
-        nativeItem.isEnabled = isHiDPI
-        hidpiItem.isEnabled = !isHiDPI
-
-        refreshHeader.isHidden = false
-        let activeRate = isHiDPI ? controller.refreshRate : controller.preferredRefreshRate
-        for (hz, item) in refreshItems {
-            item.state = abs(hz - activeRate) < 0.5 ? .on : .off
-            // 没启用虚拟屏时档位仍可点（只是记下偏好，下次启用生效）
-            item.isEnabled = true
+    /// 用户把某块屏切回原生后，这块屏以后再有故障可以重新弹提示。
+    private func clearRecoveredFailures(_ summaries: [DisplaySummary]) {
+        for summary in summaries where summary.state == .native {
+            reportedFailures.removeValue(forKey: summary.identity)
         }
-
-        statusItem.button?.image = Self.statusImage(active: isHiDPI)
-        statusItem.button?.toolTip = isHiDPI
-            ? String(format: "HiDPI — %@ · %.0fHz", controller.state.label, controller.refreshRate)
-            : "HiDPI — 当前 \(controller.state.label)"
     }
 
     // MARK: - 动作
 
-    @objc private func selectNative() {
-        controller.apply(.native)
+    @objc private func selectState(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? ScreenMenuTarget,
+              let state = target.state else { return }
+        controller.apply(state, to: target.identity)
         refresh()
     }
 
     @objc private func selectRefreshRate(_ sender: NSMenuItem) {
-        guard let hz = sender.representedObject as? NSNumber else { return }
-        let ok = controller.setRefreshRate(hz.doubleValue)
+        guard let target = sender.representedObject as? ScreenMenuTarget,
+              let hz = target.hz else { return }
+        let ok = controller.setRefreshRate(hz, for: target.identity)
         refresh()
-        if !ok, controller.state == .hidpi {
-            let alert = NSAlert()
-            alert.messageText = "无法切换到 \(hz.intValue) Hz"
-            alert.informativeText = "系统没有为当前虚拟屏提供这一档刷新率。"
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "好")
-            NSApp.activate(ignoringOtherApps: true)
-            alert.runModal()
-        }
+        guard !ok else { return }
+        alert(title: "无法切换到 \(Int(hz)) Hz",
+              message: "系统没有为这块屏幕的虚拟屏提供这一档刷新率。",
+              style: .warning)
     }
 
-    @objc private func selectHiDPI() {
-        controller.apply(.hidpi)
+    @objc private func enableAllHiDPI() {
+        controller.applyToAll(.hidpi)
+        refresh()
+    }
+
+    @objc private func disableAllHiDPI() {
+        controller.applyToAll(.native)
         refresh()
     }
 
@@ -179,20 +263,47 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
             guard let self else { return }
             self.refreshCleanupState()
 
-            let alert = NSAlert()
             if let error {
-                alert.messageText = "清理失败"
-                alert.informativeText = error
-                alert.alertStyle = .warning
+                self.alert(title: "清理失败", message: error, style: .warning)
             } else {
-                alert.messageText = "已清理残留色彩描述文件"
-                alert.informativeText = remaining == 0
-                    ? "全部清理完成，ColorSync 服务已重启。"
-                    : "还剩 \(remaining) 个，可以再点一次。"
+                self.alert(title: "已清理残留色彩描述文件",
+                           message: remaining == 0
+                                ? "全部清理完成，ColorSync 服务已重启。"
+                                : "还剩 \(remaining) 个，可以再点一次。",
+                           style: .informational)
             }
-            alert.addButton(withTitle: "好")
-            NSApp.activate(ignoringOtherApps: true)
-            alert.runModal()
+        }
+    }
+
+    /// 锁定全部 ICC 描述文件。需要管理员授权（NSAppleScript 的
+    /// `with administrator privileges` 会弹系统密码框）。
+    @objc private func lockColorProfiles() {
+        lockItem.isEnabled = false
+        lockItem.title = "正在申请管理员授权…"
+
+        ColorSyncHygiene.lockAll { [weak self] remaining, error in
+            guard let self else { return }
+            self.refreshLockState()
+
+            if let error {
+                self.alert(title: "锁定色彩描述文件失败", message: error, style: .warning)
+            } else if remaining == 0 {
+                self.alert(
+                    title: "色彩描述文件已全部锁定",
+                    message: """
+                    系统将无法再写入这些文件，ColorSync 服务已重启。
+
+                    锁定会阻止之后的一切写入，包括系统重建描述文件与硬件校色产生的更新。
+                    做硬件校色前需要先手动解锁：
+                    sudo chflags nouchg /Library/ColorSync/Profiles/Displays/*.icc
+                    """,
+                    style: .informational
+                )
+            } else {
+                self.alert(title: "部分文件未锁定",
+                           message: "仍有 \(remaining) 个描述文件未冻结，可以再点一次。",
+                           style: .warning)
+            }
         }
     }
 
@@ -205,7 +316,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         alert.messageText = "深度卸载 HiDPI？"
         alert.informativeText = """
         将会：
-        • 关闭虚拟屏幕，显示器立刻恢复 2560 × 1440
+        • 关闭虚拟屏幕，显示器立刻恢复原生分辨率
         • 移除登录项和偏好设置
         • 删除本 App 本体与日志
         • 清理遗留的色彩描述文件（需要管理员密码）
@@ -220,20 +331,32 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         Uninstaller.performAndQuit(controller: controller)
     }
 
+    private func alert(title: String, message: String, style: NSAlert.Style) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = style
+        alert.addButton(withTitle: "好")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
     // MARK: - VirtualDisplayControllerDelegate
 
     func displayControllerDidUpdate(_ controller: VirtualDisplayController) {
         refresh()
     }
 
-    func displayController(_ controller: VirtualDisplayController, didFailWith message: String) {
-        let alert = NSAlert()
-        alert.messageText = "无法启用 HiDPI"
-        alert.informativeText = message
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "好")
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+    func displayController(_ controller: VirtualDisplayController,
+                           didFailWith message: String,
+                           identity: String?) {
+        // 同一块屏的同一类错误只弹一次：修复流程会连续失败三次，
+        // 每次都弹窗会把用户挡在别的事情外面。
+        let key = identity ?? "-"
+        guard reportedFailures[key] != message else { return }
+        reportedFailures[key] = message
+
+        alert(title: "无法启用 HiDPI", message: message, style: .warning)
     }
 
     // MARK: - 状态栏图标

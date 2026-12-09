@@ -42,9 +42,13 @@
 // 所以 serialNum 必须**稳定**：同一块虚拟屏在多次创建/重建之间复用同一个身份，系统就不再
 // 分配新 UUID。只有确认身份被降级（拿不到 HiDPI 模式）时才切到下一个槽位，且槽位总数固定
 // 为 4 —— 每块几何尺寸最多占用 4 个 UUID，永久不会失控。
+//
+// 多显示器下几何尺寸不再唯一：两块 2560 × 1440 的物理屏会算出同一个 3840 × 2160 帧缓冲。
+// 因此 serialNum 再混入一个「物理屏盐值」（0…63），由 Swift 侧按物理屏 UUID 分配并持久化。
 
 static const uint32_t kSerialBase = 0x777001;
 static const uint32_t kSlotCount  = 4;
+static const uint32_t kSaltCount  = 64;
 static NSString *const kDefaultsSuite = @"local.hidpi4k";
 
 NSArray<NSNumber *> *VDBSupportedRefreshRates(void) {
@@ -58,8 +62,10 @@ NSArray<NSNumber *> *VDBSupportedRefreshRates(void) {
     return rates;
 }
 
-static NSString *HDSlotKey(uint32_t w, uint32_t h) {
-    return [NSString stringWithFormat:@"serialSlot.%ux%u", w, h];
+/// 槽位必须按「几何尺寸 + 盐值」分开存：两块同尺寸屏如果共用一个键，
+/// 一块屏切身份会把另一块也带走，最后两块虚拟屏撞到同一个 serialNum。
+static NSString *HDSlotKey(uint32_t w, uint32_t h, uint32_t salt) {
+    return [NSString stringWithFormat:@"serialSlot.%ux%u.%u", w, h, salt];
 }
 
 static NSUserDefaults *HDDefaults(void) {
@@ -75,6 +81,7 @@ static NSUserDefaults *HDDefaults(void) {
     uint32_t _lastWidth;
     uint32_t _lastHeight;
     double _lastRefreshRate;
+    uint32_t _identitySalt;
 }
 
 - (instancetype)init {
@@ -82,11 +89,21 @@ static NSUserDefaults *HDDefaults(void) {
         _virtual = nil;
         _lastWidth = 0;
         _lastHeight = 0;
+        // 默认盐值 0，与单显示器时代算出的 serialNum 一致
+        _identitySalt = 0;
         // 独占一条串行队列承接虚拟屏回调，不把主线程当事件泵
         _displayQueue = dispatch_queue_create("local.hidpi4k.virtualdisplay",
                                               DISPATCH_QUEUE_SERIAL);
     }
     return self;
+}
+
+- (void)setIdentitySalt:(uint32_t)salt {
+    _identitySalt = salt % kSaltCount;
+}
+
+- (uint32_t)identitySalt {
+    return _identitySalt;
 }
 
 - (BOOL)isActive {
@@ -133,17 +150,23 @@ static NSUserDefaults *HDDefaults(void) {
 #pragma mark 身份
 
 - (uint32_t)slotForWidth:(uint32_t)w height:(uint32_t)h {
-    NSInteger v = [HDDefaults() integerForKey:HDSlotKey(w, h)];
+    NSInteger v = [HDDefaults() integerForKey:HDSlotKey(w, h, _identitySalt)];
     if (v < 0 || v >= (NSInteger)kSlotCount) v = 0;
     return (uint32_t)v;
 }
 
-/// 由几何尺寸 + 当前槽位推导出 serialNum。同一尺寸在同一槽位下恒定不变。
+/// 由几何尺寸 + 物理屏盐值 + 当前槽位推导 serialNum。三者都相同才得到同一个身份。
+///
+/// 已知后果：混入盐值改变了公式，旧版本算出的 serialNum 全部失效。每块屏升级后首次
+/// 运行都会各自注册一个新的显示器 UUID 与一份新的 ICC 描述文件（一次性，不是每个版本）。
+/// 这是 AGENTS.md「身份推导必须将物理屏标识纳入计算」的直接代价。
 - (uint32_t)serialForWidth:(uint32_t)w height:(uint32_t)h {
     if (w == 0 || h == 0) return kSerialBase;
     // 只取尺寸的高 8 位做区分，避免不同分辨率算出同一个身份
     uint32_t geo = (((w >> 8) & 0xFF) << 8) | ((h >> 8) & 0xFF);
-    return kSerialBase + geo * kSlotCount + [self slotForWidth:w height:h];
+    // 每个盐值预留 64 个连号，槽位只占其中 0…3，两者不会重叠
+    return kSerialBase + geo * 4096 + (_identitySalt % kSaltCount) * kSaltCount
+            + [self slotForWidth:w height:h];
 }
 
 - (void)resetIdentity {
@@ -151,13 +174,13 @@ static NSUserDefaults *HDDefaults(void) {
     if (w == 0 || h == 0) return;
 
     NSUserDefaults *store = HDDefaults();
-    NSString *key = HDSlotKey(w, h);
+    NSString *key = HDSlotKey(w, h, _identitySalt);
     NSUInteger next = ((NSUInteger)[store integerForKey:key] + 1) % kSlotCount;
     [store setInteger:(NSInteger)next forKey:key];
     [store synchronize];
 
-    NSLog(@"HiDPI: 身份槽位切换 %ux%u -> slot %lu (serial %u)",
-          w, h, (unsigned long)next, [self serialForWidth:w height:h]);
+    NSLog(@"HiDPI: 身份槽位切换 %ux%u salt=%u -> slot %lu (serial %u)",
+          w, h, _identitySalt, (unsigned long)next, [self serialForWidth:w height:h]);
 }
 
 #pragma mark 生命周期

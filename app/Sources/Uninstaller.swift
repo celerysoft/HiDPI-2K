@@ -41,11 +41,14 @@ enum Uninstaller {
     /// 这些 ICC 是 WindowServer 给每个虚拟显示器身份注册的，系统从不回收。
     /// 旧版本每次重建虚拟屏都换身份号，两天能堆两百个，ColorSync 每次启动都要
     /// 重新注册一遍，CPU 直接打满。卸载时必须一起清掉，否则等于没卸干净。
+    ///
+    /// 删除前先 `chflags nouchg`：被锁定（uchg）的文件 `find -delete` 删不掉，
+    /// 结果是「提示成功但文件还在」。
     private static func pruneColorSyncProfiles() {
         guard ColorSyncHygiene.staleProfileCount() > 0 else { return }
 
         let script = """
-        do shell script "/usr/bin/find /Library/ColorSync/Profiles/Displays -maxdepth 1 -name 'HiDPI *.icc' -delete 2>/dev/null; /usr/bin/killall -9 colorsyncd colorsync.displayservices colorsync.useragent 2>/dev/null; /bin/echo ok" with administrator privileges with prompt "清理 HiDPI 遗留的色彩描述文件（不清理会拖慢系统色彩服务）"
+        do shell script "/usr/bin/find /Library/ColorSync/Profiles/Displays -maxdepth 1 -name 'HiDPI *.icc' -exec /usr/bin/chflags nouchg {} + 2>/dev/null; /usr/bin/find /Library/ColorSync/Profiles/Displays -maxdepth 1 -name 'HiDPI *.icc' -delete 2>/dev/null; /usr/bin/killall -9 colorsyncd colorsync.displayservices colorsync.useragent 2>/dev/null; /bin/echo ok" with administrator privileges with prompt "清理 HiDPI 遗留的色彩描述文件（不清理会拖慢系统色彩服务）"
         """
 
         var errorInfo: NSDictionary?
