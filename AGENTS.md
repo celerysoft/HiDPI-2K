@@ -347,13 +347,17 @@ ad-hoc 签名变化后登录项失效，但 `SMAppService.mainApp.status` 仍返
 - 刷新率：两块屏统一到 60 Hz 无效；
 - 分辨率：2560 × 1440 与 1920 × 1080 混合无效；
 - ICC 文件冲突：两份 `DELL S2721DGF*.icc` 均为系统生成的通用描述文件，仅 UUID 不同；
-- 布局残骸：清理后 ColorSync 循环仍在，只是频率减半。
+- 布局残骸：清理后 ColorSync 循环仍在，只是频率减半；
+- 微信输入法：`WeType` 进程全部退出后查询次数与 CPU 无变化（11 至 12 次 / 分钟、59.8% 至 59.5%）；
+- 卡住的 App：退出 `System Settings` 与 `Activity Monitor` 后同样无变化。
+
+补充观察：`killall colorsyncd colorsync.useragent colorsync.displayservices` 之后进程会立刻重启并回到 59% + 41%，说明存在持续的外部触发源，不是进程内部的累积错误。
 
 剩余待测：
 
 1. 拔掉连接在同一台 U2515H 上的另一台旧 Mac。两台主机共接一台显示器时，显示器会反复探测非活动输入，可能产生热插拔抖动。这是目前唯一未排除的外部变量。
-2. 把 U2515H 改接 USB-C → DP 线，S2721DGF 接内置 HDMI，交换两屏的端口路径。
-3. 在双屏状态下 `sudo killall colorsyncd colorsync.useragent`，观察是否重新自激。已观察到该进程会自行重启并立刻回到循环，预期希望不大。
+2. 两块屏设为镜像而非扩展桌面，观察循环是否消失。该结果直接决定多屏 HiDPI 方案的可行性，因为本方案走的就是镜像路径。
+3. 把 U2515H 改接 USB-C → DP 线，S2721DGF 接内置 HDMI，交换两屏的端口路径。
 
 判定依据统一为 ColorSync 查询频率（正常应为 0 至个位数每分钟）与 `Skip mode` 行数，不看主观卡顿感受。
 
