@@ -1,4 +1,6 @@
-# 2K 显示器启用 HiDPI
+# HiDPI 2K
+
+给 2K（2560 × 1440）显示器启用 1080p HiDPI 的菜单栏工具。
 
 DELL S2721DGF（2560 × 1440，27 英寸）在 macOS 下默认按 1:1 像素映射，一个像素对应一个点，界面元素偏小，小字号边缘出现锯齿。本 App 让系统改用 4K 帧缓冲渲染，再将画面下采样到 1440p 面板，使界面按 1920 × 1080 逻辑尺寸呈现，并获得 Retina 级别的文字锐度。
 
@@ -15,7 +17,11 @@ cd app
 ./build.sh --install      # 构建并安装到 /Applications，安装后自动启动
 ```
 
-仅构建不安装时执行 `./build.sh`，产物位于 `app/dist/HiDPI.app`。
+仅构建不安装时执行 `./build.sh`，产物位于 `app/dist/HiDPI 2K.app`。
+
+从旧版本升级时不必先手动卸载：`--install` 会停掉改名前那个实例，删掉 `/Applications/HiDPI.app` 与旧日志，再装上新名字。按屏偏好、刷新率档位与显示器身份一并沿用，不会重新分配。
+
+曾用名字：`HiDPI`（bundle ID `local.hidpi4k`）。改成现在的名字是因为旧 ID 里的 `4k` 与实际用途相反 —— 本 App 只对 1440p 面板有意义，4K 面板原生就有 HiDPI，用不上它。
 
 ## 使用
 

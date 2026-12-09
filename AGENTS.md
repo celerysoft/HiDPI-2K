@@ -40,7 +40,7 @@ python3 ~/.config/alma/skills/tech-doc-style-chinese/scripts/lint_copy_rules.py 
 
 ```bash
 cd app
-./build.sh              # 只构建，产物位于 app/dist/HiDPI.app
+./build.sh              # 只构建，产物位于 app/dist/HiDPI 2K.app
 ./build.sh --install    # 构建并安装到 /Applications，随后启动
 ```
 
@@ -49,10 +49,10 @@ cd app
 代码改动完成后验证以下三项，缺少任一项不视为通过：
 
 1. `./build.sh` 退出码为 0，且无弃用警告。
-2. `codesign --verify --verbose=2 dist/HiDPI.app` 输出 `valid on disk` 与 `satisfies its Designated Requirement`。
+2. `codesign --verify --verbose=2 "dist/HiDPI 2K.app"` 输出 `valid on disk` 与 `satisfies its Designated Requirement`。
 3. 实际启动一次，确认菜单栏图标出现、切换 HiDPI 生效。涉及显示的改动必须在真实显示器上验证，`system_profiler SPDisplaysDataType` 可直接查看虚拟屏与镜像状态。
 
-`--install` 会先终止正在运行的旧版本。测试期间若不替换 `/Applications` 中的正式版本，使用 `./build.sh` 构建后执行 `open dist/HiDPI.app`。
+`--install` 会先终止正在运行的旧版本。测试期间若不替换 `/Applications` 中的正式版本，使用 `./build.sh` 构建后执行 `open "dist/HiDPI 2K.app"`。
 
 ## 版本约定
 
@@ -77,7 +77,7 @@ tag 名只允许 `v` 加三段数字。禁止使用 `v1.0-single-display` 一类
 当前版本线：
 
 - `v1.0.0`：单显示器基线。
-- `v1.1.0`：多显示器各自开启 1080p HiDPI。代码已完成，待双屏真机验证通过后打 tag。
+- `v1.1.0`：多显示器各自开启 1080p HiDPI，应用更名为 HiDPI 2K，bundle ID 改为 `local.hidpi2k`。代码已完成，待双屏真机验证通过后打 tag。
 
 ## 提交规范
 
@@ -146,7 +146,7 @@ BREAKING CHANGE: 升级后首次启动会重新分配一次显示器 UUID，
 │   │   ├── HelpWindowController.swift # 说明窗口（WKWebView）
 │   │   ├── Uninstaller.swift
 │   │   ├── Preferences.swift
-│   │   ├── Log.swift                # ~/Library/Logs/HiDPI.log 文件日志
+│   │   ├── Log.swift                # ~/Library/Logs/HiDPI 2K.log 文件日志
 │   │   └── LegacyCleanup.swift      # 清理旧版 CLI 残留
 │   └── Resources/
 │       ├── help.html                # 说明页，面向软件使用者
@@ -288,13 +288,34 @@ display 1 px=3840x2160 pt=1920x1080 mirror=5 asleep=0
 
 ### 进程退出
 
-`kill -9` 会使虚拟屏成为孤儿对象并保留至系统重启，同时继续占用其 serial。下次启动使用同一身份创建虚拟屏时初始化返回 nil，创建失败。关闭 App 应使用正常退出或 `osascript -e 'quit app "HiDPI"'`。App 自身也有处理：建屏失败时自动切换至下一个身份槽位重试，最多 4 个。
+`kill -9` 会使虚拟屏成为孤儿对象并保留至系统重启，同时继续占用其 serial。下次启动使用同一身份创建虚拟屏时初始化返回 nil，创建失败。关闭 App 应使用正常退出或 `osascript -e 'quit app "HiDPI 2K"'`。App 自身也有处理：建屏失败时自动切换至下一个身份槽位重试，最多 4 个。
+
+孤儿虚拟屏还会被当成物理屏参与镜像是更麻烦的一面：它在 `NSScreen` 里照样出现，名字是 `HiDPI <宽>x<高>`。控制器因此按名字排除「不属于本进程的虚拟屏」（见 `physicalDisplays`），否则一次 `kill -9` 之后重开会被自己的幽灵屏拖乱桌面，还会连带轮换身份、白烧 UUID。
+
+### 应用改名与偏好迁移
+
+`v1.1.0` 起应用名由 `HiDPI` 改为 `HiDPI 2K`，bundle ID 由 `local.hidpi4k` 改为 `local.hidpi2k`。旧 ID 里的 `4k` 与实际用途相反：本 App 只对 1440p 面板有意义，4K 面板原生就有 HiDPI，用不上它。
+
+改名牵动的四处：
+
+1. `Info.plist` 的 `CFBundleExecutable`、`CFBundleName`、`CFBundleDisplayName` 与 `CFBundleIdentifier`。
+2. `build.sh` 的 `APP_NAME`。可执行文件名带空格，所有路径引用都要加引号。
+3. `Preferences.domainName` 与桥接层的 `kDefaultsSuite`。两处必须同步，否则桥接层按空域读槽位，每块屏都会算出新身份。
+4. `Log.fileName`。
+
+偏好不能随域改名一起丢。`Preferences.migrateLegacyDomainIfNeeded()` 在首次访问 `store` 时把旧域整份搬到新域再删掉旧域，`AppDelegate` 另在建菜单之前显式调一次。搬到的是 `identitySalt.*` 与 `serialSlot.*`，这两个丢了就等于所有屏重新分配身份，每块屏再注册一个 UUID 与一份 ICC —— 正是改名最容易踩的坑。新域已有内容时只清旧域、不覆盖。
+
+`LegacyCleanup` 里保留两个 `local.hidpi4k` 常量，用途不同、不要合并：一个是旧版 CLI 守护进程的 LaunchAgent 标签（要删的东西），一个是旧偏好域（要搬的东西）。
+
+改名不留残余：`build.sh --install` 与深度卸载都会停掉改名前那个实例、删除 `/Applications/HiDPI.app` 与旧日志。App 启动时也会按旧 bundle ID 让残留实例退出。
+
+虚拟屏的名字 `HiDPI <宽>x<高>` **保持不变**。它是 ColorSync 的 ICC 文件名来源（`HiDPI 1920x1080-<UUID>.icc`），改名会让同一身份重新生成一份不同文件名的 ICC，留下孤儿。品牌名与这个技术标识不需要一致。
 
 ### 登录项与签名
 
 ad-hoc 签名变化后登录项失效，但 `SMAppService.mainApp.status` 仍返回 `.enabled`。BTM 的登录项记录与签名绑定，签名变化后旧记录指向不存在的代码。按「已注册则跳过」实现时，修改代码并重启后 App 不再自动启动。
 
-现行做法：记录构建指纹（可执行文件 size 与 mtime），指纹变化时执行 unregister 与 register 重新登记。`sfltool dumpbtm | grep -A5 local.hidpi4k` 中 Generation 增长表示已重新登记。
+现行做法：记录构建指纹（可执行文件 size 与 mtime），指纹变化时执行 unregister 与 register 重新登记。`sfltool dumpbtm | grep -A5 local.hidpi2k` 中 Generation 增长表示已重新登记。
 
 ### 深度卸载
 
@@ -347,7 +368,7 @@ ad-hoc 签名变化后登录项失效，但 `SMAppService.mainApp.status` 仍返
 
 ## 调试
 
-日志位于 `~/Library/Logs/HiDPI.log`，超过 256 KB 时转为 `.old`。
+日志位于 `~/Library/Logs/HiDPI 2K.log`，超过 256 KB 时转为 `.old`。
 
 `NSLog` 在本 App 中只写入 stderr，由 launchd 启动时丢弃，统一日志中无法查到，因此额外维护了该文件日志。排查唤醒问题时优先查看该日志，正常序列为：
 
@@ -363,7 +384,7 @@ ad-hoc 签名变化后登录项失效，但 `SMAppService.mainApp.status` 仍返
 
 ```bash
 system_profiler SPDisplaysDataType        # 确认虚拟屏与镜像状态
-/Applications/HiDPI.app/Contents/MacOS/HiDPI --check   # 探活子进程的原始输出，每块屏一行
+/Applications/HiDPI 2K.app/Contents/MacOS/HiDPI 2K --check   # 探活子进程的原始输出，每块屏一行
 ```
 
 判断 ColorSync 循环是否复发，用 `top` 或 CPU 时间增量，不要用 `ps -o %cpu` —— 后者是进程生命周期平均占用，刚重启时会误报：
@@ -378,7 +399,7 @@ top -l 2 -o cpu -n 10 -stats pid,command,cpu    # colorsync.useragent 应接近 
 ls -lO /Library/ColorSync/Profiles/Displays | grep HiDPI    # 累积的 ICC 与 uchg 标记
 ls -l /Library/Caches/ColorSync/com.apple.colorsync.devices # 正常 2 至 7 KB，百 KB 级说明条目膨胀
 defaults read /Library/Preferences/com.apple.windowserver.displays.plist | grep -c UsedUUIDs
-defaults read local.hidpi4k                                 # 盐值、槽位、按屏偏好
+defaults read local.hidpi2k                                 # 盐值、槽位、按屏偏好
 ```
 
 `UsedUUIDs` 只增不减，条数反映历史累积。修好身份复用之后它不再增长，但历史条目无法回收，删除它们需要改动 WindowServer 自己的偏好文件，不做。
