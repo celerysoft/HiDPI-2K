@@ -42,16 +42,14 @@ enum Uninstaller {
     /// 旧版本每次重建虚拟屏都换身份号，两天能堆两百个，ColorSync 每次启动都要
     /// 重新注册一遍，CPU 直接打满。卸载时必须一起清掉，否则等于没卸干净。
     ///
-    /// 删除前先 `chflags nouchg`：被锁定（uchg）的文件 `find -delete` 删不掉，
-    /// 结果是「提示成功但文件还在」。
+    /// 删除前先 `chflags nouchg`：旧版本提供过冻结全部描述文件的功能，被冻结（uchg）的
+    /// 文件 `find -delete` 删不掉，结果是「提示成功但文件还在」。
     ///
-    /// 解冻范围是目录下全部 `*.icc`，不只是本 App 造的那些：菜单里的锁定项锁的是全部
+    /// 解冻范围是目录下全部 `*.icc`，不只是本 App 造的那些：旧版本的冻结项作用于全部
     /// 描述文件，只解自己那几个的话，卸载后系统里还留着别人被冻结的文件，
     /// 校色软件会莫名其妙写不进去，用户也找不到原因。深度卸载的语义是恢复安装前状态。
     private static func pruneColorSyncProfiles() {
-        let hasOurs = ColorSyncHygiene.staleProfileCount() > 0
-        let hasLocked = ColorSyncHygiene.lockedProfileCount() > 0
-        guard hasOurs || hasLocked else { return }
+        guard ColorSyncHygiene.staleProfileCount() > 0 else { return }
 
         let script = """
         do shell script "/usr/bin/find /Library/ColorSync/Profiles/Displays -maxdepth 1 -name '*.icc' -exec /usr/bin/chflags nouchg {} + 2>/dev/null; /usr/bin/find /Library/ColorSync/Profiles/Displays -maxdepth 1 -name 'HiDPI *.icc' -delete 2>/dev/null; /usr/bin/killall -9 colorsyncd colorsync.displayservices colorsync.useragent 2>/dev/null; /bin/echo ok" with administrator privileges with prompt "解除色彩描述文件冻结并清理 HiDPI 遗留文件"
