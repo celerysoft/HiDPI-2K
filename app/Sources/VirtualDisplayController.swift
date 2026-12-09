@@ -538,8 +538,21 @@ final class VirtualDisplayController: DisplayUnitHost {
         let names = screenNames()
         let mainID = CGMainDisplayID()
 
+        // 不属于本进程的虚拟屏：另一个实例（改名升级时新旧并存）或被杀掉的旧进程留下的孤儿。
+        // 名字是 `HiDPI <宽>x<高>`，是本 App 建虚拟屏时固定使用的名字。
+        //
+        // 必须排除：把它们当成物理屏，就会拿它们去建镜像、去排布，桌面拓扑立刻乱掉。
+        // 实测新旧两个实例并存时会互相镜像对方的虚拟屏，还触发身份槽位轮换，
+        // 一次白烧两个显示器 UUID 与两份 ICC。
+        func isForeignVirtualDisplay(_ id: CGDirectDisplayID) -> Bool {
+            guard let name = names[id] else { return false }
+            return name.hasPrefix("HiDPI ")
+        }
+
         var result: [PhysicalDisplay] = []
-        for id in ids where id != kCGNullDirectDisplay && !virtualIDs.contains(id) {
+        for id in ids where id != kCGNullDirectDisplay
+            && !virtualIDs.contains(id)
+            && !isForeignVirtualDisplay(id) {
             let identity = Self.identity(of: id)
             // 尚未镜像时记下原生像素尺寸：镜像之后这块屏报告的模式属于虚拟屏，
             // 再想读它自己的原生尺寸就读不到了。
