@@ -102,6 +102,7 @@ final class VirtualDisplayController: DisplayUnitHost {
     /// 正在应用桌面排列。排列本身会触发显示配置回调，没有这个闸门会自激。
     private var isArranging = false
     private var arrangeWork: DispatchWorkItem?
+    private var arrangeFallback: DispatchWorkItem?
 
     /// 锁屏 / 睡眠期间被搁置的状态切换，等解锁后再执行
     private var pendingStates: [String: DisplayState] = [:]
@@ -434,13 +435,57 @@ final class VirtualDisplayController: DisplayUnitHost {
 
     /// 去抖后重排。建屏、销毁、拔插都会连着触发好几次状态变化，
     /// 每次都排一遍会互相打断，等它们落定再动一次就够。
+    ///
+    /// 镜像还没建立时不能排：那一刻新建的虚拟屏还占着原点，WindowServer 随后会把
+    /// 整个桌面按它重算一次，主屏就来回跳。等所有单元落定再动手。
+    /// 等待另设超时兜底 —— 镜像失败时单元会一直停在「未落定」，不能因此永不排布。
     private func scheduleArrange(delay: TimeInterval = 0.4) {
         arrangeWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.arrangeLayout()
+            guard let self else { return }
+            if self.units.values.contains(where: \.isMidTransition) {
+                self.scheduleArrangeFallback()
+                return
+            }
+            self.arrangeLayout()
         }
         arrangeWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// 排布的超时兜底：等满 2 秒仍有人没落定，就按当前拓扑排一次。
+    private func scheduleArrangeFallback() {
+        arrangeFallback?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.arrangeLayout()
+        }
+        arrangeFallback = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
+    }
+
+    /// 这块屏在记录布局里的目标原点。
+    ///
+    /// 与 `arrangeLayout` 共用同一份顺序，但宽度取逻辑宽度而不是现场读数：
+    /// 建镜像的那一刻桌面还没定型，`CGDisplayBounds` 读到的是中间态。
+    func targetOrigin(for identity: String) -> CGPoint? {
+        var x: CGFloat = 0
+        for target in layoutTargets() {
+            if target.identity == identity {
+                return CGPoint(x: x, y: 0)
+            }
+            x += logicalWidth(of: target)
+        }
+        return nil
+    }
+
+    private func logicalWidth(of target: LayoutTarget) -> CGFloat {
+        let bounds = CGDisplayBounds(target.displayID)
+        if bounds.width > 1 { return bounds.width }
+        // 刚建好的虚拟屏可能还没进 bounds 查询，按帧缓冲的一半算（HiDPI 的逻辑宽度）
+        if let unit = units[target.identity], unit.state == .hidpi {
+            return unit.framebufferSize.width / 2
+        }
+        return bounds.width
     }
 
     /// 取这块屏的单元，没有就建一个。已有单元只更新 displayID（`rebind`），
@@ -1067,10 +1112,8 @@ struct ProbeSnapshot {
     func verdict(physicalID: CGDirectDisplayID,
                  virtualID: CGDirectDisplayID,
                  framebuffer: CGSize) -> ProbeResult {
-        if let physical = display(physicalID), physical.asleep {
-            return .asleep
-        }
-        guard display(physicalID) != nil else { return .idle }
+        guard let physical = display(physicalID) else { return .idle }
+        if physical.asleep { return .asleep }
         guard virtualID != kCGNullDirectDisplay, let virtual = display(virtualID) else {
             return .mirrorBroken
         }
@@ -1084,7 +1127,7 @@ struct ProbeSnapshot {
             return .notHiDPI
         }
         // 真 HiDPI 的判据是「帧缓冲 = 2 倍逻辑尺寸」，同时物理屏必须镜像到这块虚拟屏
-        if isHiDPI && display(physicalID)?.mirror == virtual.id {
+        if isHiDPI && physical.mirror == virtual.id {
             return .ok
         }
         return .mirrorBroken

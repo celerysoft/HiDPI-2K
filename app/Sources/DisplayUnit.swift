@@ -49,6 +49,9 @@ protocol DisplayUnitHost: AnyObject {
     /// 全局动作闸门
     var gate: DisplaysGate { get }
 
+    /// 这块屏在记录布局里的目标原点
+    func targetOrigin(for identity: String) -> CGPoint?
+
     /// 状态或刷新率变化，需要刷新菜单
     func unitDidUpdate(_ unit: DisplayUnit)
 
@@ -230,7 +233,7 @@ final class DisplayUnit {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             guard let self else { return }
 
-            let ok = self.mirror(force: true)
+            let ok = self.mirror(force: true, origin: self.host?.targetOrigin(for: self.identity))
             if !ok {
                 self.lastError = "无法建立镜像关系"
                 if !silentIfFailed {
@@ -277,7 +280,7 @@ final class DisplayUnit {
         // 换模式后镜像关系大概率被摘掉，稍等再重新建立
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             guard let self, self.state == .hidpi, self.bridge.isActive else { return }
-            _ = self.mirror(force: true)
+            _ = self.mirror(force: true, origin: self.host?.targetOrigin(for: self.identity))
             self.host?.unitDidUpdate(self)
         }
         return true
@@ -285,13 +288,31 @@ final class DisplayUnit {
 
     // MARK: - 镜像
 
-    /// 把本单元对应的物理屏镜像到虚拟屏。
+    /// 虚拟屏已创建、镜像还没建立。此时桌面尚未定型，不能据此排布。
+    ///
+    /// 镜像失败也会停留在这个状态，所以控制器只能把它当作「稍等」的信号，
+    /// 不能无条件等待 —— 排布另有一份超时兜底。
+    var isMidTransition: Bool {
+        guard state == .hidpi, bridge.isActive else { return false }
+        return CGDisplayMirrorsDisplay(displayID) != bridge.displayID
+    }
+
+    /// 把本单元对应的物理屏镜像到虚拟屏，并在同一个配置事务里设定虚拟屏的原点。
+    ///
+    /// 原点必须和镜像一起提交：新建的虚拟屏会先落在原点 `(0,0)`、顺手抢走主屏，
+    /// 等下一次事务再摆回去，用户就看到桌面整体左右跳一次。
+    /// 两个动作放在一次 `CGBeginDisplayConfiguration` 里，WindowServer 一次算完，
+    /// 中间不存在「新屏占着原点」的中间状态。
+    ///
+    /// - Parameters:
+    ///   - force: 为真时即使镜像关系已正确也重新提交一次（修复路径用）
+    ///   - origin: 虚拟屏在桌面上的目标原点；nil 表示不动位置
     @discardableResult
-    func mirror(force: Bool) -> Bool {
+    func mirror(force: Bool, origin: CGPoint? = nil) -> Bool {
         guard bridge.isActive else { return false }
         guard displayID != kCGNullDirectDisplay else { return false }
 
-        if !force && CGDisplayMirrorsDisplay(displayID) == bridge.displayID {
+        if !force && origin == nil && CGDisplayMirrorsDisplay(displayID) == bridge.displayID {
             return true
         }
 
@@ -299,9 +320,19 @@ final class DisplayUnit {
         guard CGBeginDisplayConfiguration(&config) == .success, let config else {
             return false
         }
+
+        var originErr: CGError = .success
+        if let origin {
+            originErr = CGConfigureDisplayOrigin(
+                config,
+                bridge.displayID,
+                Int32(origin.x.rounded()),
+                Int32(origin.y.rounded())
+            )
+        }
         let mirrorErr = CGConfigureDisplayMirrorOfDisplay(config, displayID, bridge.displayID)
         let doneErr = CGCompleteDisplayConfiguration(config, .forSession)
-        return mirrorErr == .success && doneErr == .success
+        return originErr == .success && mirrorErr == .success && doneErr == .success
     }
 
     /// 物理屏换了（重新插拔或显示配置变化），更新标识并重新建立镜像。
@@ -410,7 +441,7 @@ final class DisplayUnit {
         //    唤醒后头几次重连经常打空（WindowServer 还没准备好），所以这里多试几次，
         //    试完还不行才升级到重建。
         if bridge.isActive {
-            if mirror(force: true) {
+            if mirror(force: true, origin: host?.targetOrigin(for: identity)) {
                 softMirrorRetries = 0
                 host?.unitDidUpdate(self)
                 return
@@ -478,7 +509,7 @@ final class DisplayUnit {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             guard let self, self.state == .hidpi, self.canRepairNow else { return }
-            self.mirror(force: true)
+            self.mirror(force: true, origin: self.host?.targetOrigin(for: self.identity))
             self.host?.unitDidUpdate(self)
         }
     }
