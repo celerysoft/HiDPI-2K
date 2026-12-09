@@ -137,7 +137,8 @@ BREAKING CHANGE: 升级后首次启动会重新分配一次显示器 UUID，
 │   │   ├── main.swift               # 入口与 --check 探活分支
 │   │   ├── AppDelegate.swift        # 生命周期
 │   │   ├── StatusBarController.swift # 菜单栏与菜单
-│   │   ├── VirtualDisplayController.swift # 虚拟屏生命周期、事件驱动自愈、探活子进程
+│   │   ├── VirtualDisplayController.swift # 协调者：进程级资源、电源与会话状态、探活子进程
+│   │   ├── DisplayUnit.swift         # 一屏一套：单个物理屏的虚拟屏生命周期与自愈
 │   │   ├── VirtualDisplayBridge.{h,m}  # CGVirtualDisplay 私有 API 封装、身份池、刷新率
 │   │   ├── RefreshRates.swift        # 刷新率档位定义
 │   │   ├── ColorSyncHygiene.swift    # 检测与清理残留 ColorSync 描述文件
@@ -170,7 +171,14 @@ GPU 硬件镜像与下采样
 
 虚拟屏是进程内对象：进程存在时 HiDPI 生效，进程退出后显示器立即回到原生分辨率。方案不含驱动，不修改系统文件，不关闭 SIP。
 
-`VirtualDisplayController` 同时管理三部分状态：虚拟屏（`bridge`）、镜像关系（`mirror()`）、自愈循环（`startObserving()` 与 `repair()`）。状态判断必须通过子进程完成，原因见「探活必须使用子进程」。
+代码按「每屏一套控制器」分层：
+
+- `DisplayUnit` 管一块物理屏：它自己的 `VirtualDisplayBridge`、镜像关系、`state`、`lastError`、修复预算（`brokeStreak`、`consecutiveRebuilds`、`softMirrorRetries`）。单元不注册任何回调，也不感知电源状态。
+- `VirtualDisplayController` 管进程级资源：显示变化回调、探活子进程、15 秒兜底巡检、电源与会话通知、唤醒静默期。它通过 `DisplayUnitHost` 协议给单元提供 `DisplaysGate`（现在能不能动手）并接收单元上报的动作请求。菜单只与控制器交互。
+
+当前版本仍是单显示器行为：`ensureActiveUnit()` 只认领像素面积最大的一块物理屏，其余忽略。单元集合、探活协议、身份推导尚未扩展到多屏，见「多显示器改造」。
+
+状态判断必须通过子进程完成，原因见「探活必须使用子进程」。
 
 ## 关键约束
 
@@ -246,6 +254,38 @@ ad-hoc 签名变化后登录项失效，但 `SMAppService.mainApp.status` 仍返
 ### 依赖 WindowServer 连接
 
 获取显示器状态需要 `NSApplication`，因此 `main.swift` 中 `--check` 分支必须在 AppKit 初始化之前执行 `exit`。
+
+## 多显示器改造
+
+结论先写在这里：**多屏方案尚未验证，不要凭结构重构就认为它可用。**
+
+2026-12-09 15:10 的一次实测：在单屏 HiDPI 正常运行的状态下接入第二台显示器（DELL U2515H，2560 × 1440），整机随后失去响应，只能拔掉显示器才恢复。事后取证：
+
+| 观察项 | 实际值 | 说明 |
+|---|---|---|
+| `/Library/ColorSync/Profiles/Displays` 中 `HiDPI *.icc` | 4 个 | 正好等于 4 个身份槽位，没有堆积 |
+| `windowserver.displays.plist` 的 `UsedUUIDs` | 40 条 | 没有失控，与旧版 220 条那种事故不同 |
+| ColorSync 查询频率 | 每约 2.5 秒一次，持续 2 分 42 秒 | 每次重建 3 份设备描述文件（两块物理屏 + 虚拟屏） |
+| WindowServer 模式枚举 | 15:12:14 与 15:13:07 各重枚举一次虚拟屏模式表 | 每次 67 行 `Skip mode` |
+| `kCGSDisplayDisplaySystemStateChanged` | 15:12:14 一秒内 125 条 | seed 原地不动（3166 → 3166），实际状态没变 |
+| App 自身日志 | 该时段无任何记录 | 没有触发重建，不是修复逻辑在打转 |
+
+同时排除了两个可疑项：`--check` 连跑 5 次，`WillReconfigure` 计数保持 0，探活是纯只读；系统内没有 BetterDisplay 一类第三方在争抢镜像关系。
+
+因此这不是「ICC 池污染」的复发，而是「两块物理屏 + 一块被硬件镜像的虚拟屏」这个拓扑让 WindowServer 反复重枚举虚拟屏模式表，ColorSync 被拖着每 2.5 秒重建一遍设备描述文件。两者现象相似，成因不同。
+
+对改造的直接影响：给每块屏各配一块虚拟屏会变成 2 块物理 + 2 块虚拟、两条硬件镜像链，按上面这次的现象推断风险高于现状。打开多屏之前必须先做隔离实验，至少分三次：
+
+1. 只接两块物理屏、**不运行**本 App，观察是否出现同样的 ColorSync 循环。用于判断现象是否与本 App 无关。
+2. 运行本 App 但只用原生分辨率（不创建虚拟屏），观察是否稳定。
+3. 创建两块虚拟屏，先用最短的探活间隔和最小模式表，观察 WindowServer 是否进入重枚举循环。
+
+实验期间保持 `~/Library/Logs/HiDPI.log` 与 `system_profiler SPDisplaysDataType` 的输出留存。判断依据是 ColorSync 查询频率与 `Skip mode` 行数，不是主观卡顿感受。
+
+改造未完成前必须遵守的两条：
+
+- 身份推导要混入物理屏稳定身份（`CGDisplayCreateUUIDFromDisplayID`，已由 `VirtualDisplayController.identity(of:)` 提供）。两块同为 3840 × 2160 的虚拟屏如果只按几何尺寸推导 `serialNum`，会算出同一个身份。
+- 探活子进程要按显示器分别报告结论，并把每块屏的期望尺寸一起传下去。当前 `--check` 只认一个 `HiDPITarget.framebufferSize`，且「任意一块屏镜像正确」就返回 `ok`，多屏下会漏报。
 
 ## 实测结论：不可行方案
 

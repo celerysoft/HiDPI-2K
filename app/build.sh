@@ -33,6 +33,7 @@ swiftc -O -swift-version 5 \
        Sources/AppDelegate.swift \
        Sources/StatusBarController.swift \
        Sources/VirtualDisplayController.swift \
+       Sources/DisplayUnit.swift \
        Sources/HelpWindowController.swift \
        Sources/Uninstaller.swift \
        Sources/Preferences.swift \
