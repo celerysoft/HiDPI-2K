@@ -169,7 +169,7 @@ final class VirtualDisplayController: DisplayUnitHost {
             // 开机自动登录后如果立刻锁屏，这时候建屏必然失败，等解锁再来
             if self.gate.isSuspended {
                 self.queuePendingRestore()
-                Log.info("HiDPI: 启动时处于锁屏，等解锁后再恢复")
+                Log.info("HiDPI 2K: 启动时处于锁屏，等解锁后再恢复")
                 return
             }
             self.restoreEnabledUnits()
@@ -188,7 +188,7 @@ final class VirtualDisplayController: DisplayUnitHost {
         }
         Preferences.setEnabled(true, for: legacy.identity)
         Preferences.consumeLegacyRestoreFlag()
-        Log.info("HiDPI: 迁移旧版本偏好，把「启动时恢复」记到 %@ 上", legacy.name)
+        Log.info("HiDPI 2K: 迁移旧版本偏好，把「启动时恢复」记到 %@ 上", legacy.name)
     }
 
     /// 只恢复上次选择过 HiDPI 的那几块屏
@@ -314,7 +314,7 @@ final class VirtualDisplayController: DisplayUnitHost {
             .sorted { CGDisplayBounds($0.displayID).origin.x < CGDisplayBounds($1.displayID).origin.x }
             .map(\.identity)
         Preferences.layoutOrder = order
-        Log.info("HiDPI: 记录原生布局，主屏 %@，顺序 %@",
+        Log.info("HiDPI 2K: 记录原生布局，主屏 %@，顺序 %@",
                  mainPhysical.name, order.joined(separator: " → "))
     }
 
@@ -358,10 +358,10 @@ final class VirtualDisplayController: DisplayUnitHost {
         isArranging = false
 
         guard failed == false, done == .success else {
-            Log.info("HiDPI: 桌面排列未能应用（配置失败）")
+            Log.info("HiDPI 2K: 桌面排列未能应用（配置失败）")
             return
         }
-        Log.info("HiDPI: 已按 %@ 排列桌面", targets.map(\.name).joined(separator: " → "))
+        Log.info("HiDPI 2K: 已按 %@ 排列桌面", targets.map(\.name).joined(separator: " → "))
     }
 
     private struct LayoutTarget {
@@ -505,7 +505,7 @@ final class VirtualDisplayController: DisplayUnitHost {
             host: self
         )
         units[target.identity] = unit
-        Log.info("HiDPI: 新建显示单元 %@（盐值 %u，刷新率 %.0fHz）",
+        Log.info("HiDPI 2K: 新建显示单元 %@（盐值 %u，刷新率 %.0fHz）",
                  target.name, unit.salt, unit.preferredRefreshRate)
         return unit
     }
@@ -735,7 +735,7 @@ final class VirtualDisplayController: DisplayUnitHost {
 
         func watch(_ name: Notification.Name, _ label: String, _ action: @escaping () -> Void) {
             let token = workspace.addObserver(forName: name, object: nil, queue: .main) { _ in
-                Log.info("HiDPI: 收到系统通知 —— %@", label)
+                Log.info("HiDPI 2K: 收到系统通知 —— %@", label)
                 action()
             }
             systemObservers.append(token)
@@ -814,7 +814,7 @@ final class VirtualDisplayController: DisplayUnitHost {
         gate.settleUntil = nil
         guard !gate.isSuspended else { return }
         gate.isSuspended = true
-        Log.info("HiDPI: 暂停自愈（%@）", reason)
+        Log.info("HiDPI 2K: 暂停自愈（%@）", reason)
     }
 
     /// 唤醒 / 解锁：给一段静默期再重新开始，同时把修复预算清零 ——
@@ -838,7 +838,7 @@ final class VirtualDisplayController: DisplayUnitHost {
             unit.resetRepairBudget()
         }
 
-        Log.info("HiDPI: 恢复自愈（%@），静默 %.0f 秒", reason, Self.wakeSettleWindow)
+        Log.info("HiDPI 2K: 恢复自愈（%@），静默 %.0f 秒", reason, Self.wakeSettleWindow)
 
         // 锁屏期间被搁置的切换，现在补上
         flushPendingStates()

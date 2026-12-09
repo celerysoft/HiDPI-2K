@@ -4,11 +4,16 @@ import Foundation
 ///
 /// 为什么要自己写：本 App 的 `NSLog` 只落在 stderr（由 launchd 启动时直接丢弃），
 /// 统一日志里查不到，出问题基本没法事后复盘。这里补一份
-/// `~/Library/Logs/HiDPI.log`，超过 256KB 自动轮转成 `.old`。
+/// `~/Library/Logs/HiDPI 2K.log`，超过 256KB 自动轮转成 `.old`。
 enum Log {
+    /// 改名前的日志文件名，`LegacyCleanup` 用它清掉旧文件。
+    static let previousFileName = "HiDPI.log"
+
+    static let fileName = "HiDPI 2K.log"
+
     private static let path: String = {
         let dir = ("~/Library/Logs" as NSString).expandingTildeInPath
-        return (dir as NSString).appendingPathComponent("HiDPI.log")
+        return (dir as NSString).appendingPathComponent(fileName)
     }()
 
     private static let formatter: DateFormatter = {

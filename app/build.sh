@@ -1,12 +1,14 @@
 #!/bin/bash
-# 构建 HiDPI.app
+# 构建 HiDPI 2K.app
 #
-#   ./build.sh              # 构建到 dist/HiDPI.app
+#   ./build.sh              # 构建到 dist/HiDPI 2K.app
 #   ./build.sh --install    # 构建并安装到 /Applications，然后启动
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP_NAME="HiDPI"
+APP_NAME="HiDPI 2K"
+# 改名前的应用名。安装时一并清掉，避免 /Applications 里并排两个图标。
+OLD_APP_NAME="HiDPI"
 BUNDLE="dist/$APP_NAME.app"
 INSTALL_USER="/Applications/$APP_NAME.app"
 INSTALL=0
@@ -68,10 +70,15 @@ codesign --verify --verbose=2 "$BUNDLE" 2>&1 | sed 's/^/    /'
 
 if [ "$INSTALL" = "1" ]; then
     echo "==> 安装到 /Applications"
-    # 先停掉正在运行的旧版本
-    osascript -e 'tell application "HiDPI" to quit' >/dev/null 2>&1 || true
+    # 先停掉正在运行的版本，新旧名字都停：改名后系统里可能还留着旧的那个
+    osascript -e "tell application \"$APP_NAME\" to quit" >/dev/null 2>&1 || true
+    osascript -e "tell application \"$OLD_APP_NAME\" to quit" >/dev/null 2>&1 || true
     pkill -x "$APP_NAME" >/dev/null 2>&1 || true
+    pkill -x "$OLD_APP_NAME" >/dev/null 2>&1 || true
     sleep 1
+    # 清理改名前的应用与日志，否则 Dock 与访达里会并排出现两个图标
+    rm -rf "/Applications/$OLD_APP_NAME.app"
+    rm -f "$HOME/Library/Logs/$OLD_APP_NAME.log" "$HOME/Library/Logs/$OLD_APP_NAME.log.old"
     rm -rf "$INSTALL_USER"
     cp -R "$BUNDLE" "$INSTALL_USER"
     echo "==> 启动"

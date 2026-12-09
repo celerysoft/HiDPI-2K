@@ -5,21 +5,21 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleExecutable</key>
-	<string>HiDPI</string>
+	<string>HiDPI 2K</string>
 	<key>CFBundleIdentifier</key>
-	<string>local.hidpi4k</string>
+	<string>local.hidpi2k</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>HiDPI</string>
+	<string>HiDPI 2K</string>
 	<key>CFBundleDisplayName</key>
-	<string>HiDPI</string>
+	<string>HiDPI 2K</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
 	<string>1.1.0</string>
 	<key>CFBundleVersion</key>
-	<string>3</string>
+	<string>4</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>LSUIElement</key>

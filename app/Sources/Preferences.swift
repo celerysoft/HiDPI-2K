@@ -13,15 +13,57 @@ enum Preferences {
     private static let mainIdentityKey = "mainDisplayIdentity"
     private static let layoutOrderKey = "layoutOrder"
     private static let nativeSizePrefix = "nativeSize."
-    private static let domainName = "local.hidpi4k"
+
+    /// 偏好域。v1.1.0 起随应用改名改为 `local.hidpi2k`，旧域由迁移搬到新域。
+    private static let domainName = "local.hidpi2k"
+
+    /// 改名前的偏好域。
+    ///
+    /// 它同时是旧版 CLI 守护进程的 LaunchAgent 标签，两者只是字符串相同：
+    /// 这里搬的是偏好，`LegacyCleanup` 删的是守护进程，不要合并成一个常量。
+    private static let legacyDomainName = "local.hidpi4k"
+
+    private static var didMigrateLegacyDomain = false
 
     /// 面板刷新率读不出来时用的保守档位。
     /// 早期默认值是 144（按开发机面板定的），多屏下不能拿它当所有屏的默认档。
     static let fallbackRefreshRate: Double = 60
 
     /// 偏好域。盐值分配需要扫描全部键，因此暴露出去。
+    ///
+    /// 首次访问时顺带完成旧域迁移，任何调用点都不会读到空域 —— 迁移晚于第一次读取
+    /// 会让盐值与槽位重新分配，每块屏都会向 WindowServer 注册一个新的 UUID 与 ICC。
     static var store: UserDefaults {
-        UserDefaults(suiteName: domainName) ?? .standard
+        migrateLegacyDomainIfNeeded()
+        return UserDefaults(suiteName: domainName) ?? .standard
+    }
+
+    /// 把旧域的全部键值搬到新域，然后删除旧域。
+    ///
+    /// 直接操作 `persistentDomain`，不经过 `store`，否则会在迁移里递归调用自己。
+    /// 新域已有内容时不搬：那说明当前版本已经写过偏好，旧域只当作残留清掉。
+    static func migrateLegacyDomainIfNeeded() {
+        guard !didMigrateLegacyDomain else { return }
+        didMigrateLegacyDomain = true
+
+        let defaults = UserDefaults.standard
+        guard let legacy = defaults.persistentDomain(forName: legacyDomainName),
+              !legacy.isEmpty else { return }
+
+        let target = UserDefaults(suiteName: domainName) ?? defaults
+        let existing = target.persistentDomain(forName: domainName) ?? [:]
+        if existing.isEmpty {
+            for (key, value) in legacy {
+                target.set(value, forKey: key)
+            }
+            target.synchronize()
+            Log.info("HiDPI 2K: 已把 %d 项偏好从 %@ 迁移到 %@",
+                     legacy.count, legacyDomainName, domainName)
+        } else {
+            Log.info("HiDPI 2K: 新偏好域已有内容，跳过迁移，仅清理旧域 %@", legacyDomainName)
+        }
+
+        defaults.removePersistentDomain(forName: legacyDomainName)
     }
 
     // MARK: - 按显示器身份
@@ -145,10 +187,11 @@ enum Preferences {
         set { store.set(newValue, forKey: everEnabledKey) }
     }
 
-    /// 删除全部偏好（深度卸载用）
+    /// 删除全部偏好（深度卸载用）。旧域一并删掉，改名前的残留不该留在系统里。
     static func wipe() {
         store.removePersistentDomain(forName: domainName)
         UserDefaults.standard.removePersistentDomain(forName: domainName)
+        UserDefaults.standard.removePersistentDomain(forName: legacyDomainName)
     }
 
     /// 偏好域名称，卸载脚本要删

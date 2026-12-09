@@ -212,7 +212,7 @@ final class DisplayUnit {
             } catch {
                 lastMessage = (error as NSError).localizedDescription
                 if attempt < Self.identitySlotCount - 1 {
-                    Log.info("HiDPI: 身份被占用，换槽位重试（第 %d 次）", attempt + 1)
+                    Log.info("HiDPI 2K: 身份被占用，换槽位重试（第 %d 次）", attempt + 1)
                     bridge.resetIdentity()
                 }
             }
@@ -430,7 +430,7 @@ final class DisplayUnit {
             return
         }
 
-        Log.info("HiDPI: 检测到身份降级，换槽位重建（第 %d 次）", consecutiveRebuilds)
+        Log.info("HiDPI 2K: 检测到身份降级，换槽位重建（第 %d 次）", consecutiveRebuilds)
         rebuildVirtualDisplay(rotateIdentity: true)
     }
 
@@ -440,7 +440,7 @@ final class DisplayUnit {
     /// 所以要尽量省着用。
     private func repair() {
         guard canRepairNow else {
-            Log.info("HiDPI: 跳过修复（睡眠 / 锁屏 / 唤醒静默期）")
+            Log.info("HiDPI 2K: 跳过修复（睡眠 / 锁屏 / 唤醒静默期）")
             return
         }
 
@@ -457,7 +457,7 @@ final class DisplayUnit {
             softMirrorRetries += 1
             if softMirrorRetries <= Self.maxSoftMirrorRetries {
                 let delay = Double(softMirrorRetries) * 1.5
-                Log.info("HiDPI: 重连镜像失败，%.1f 秒后重试（软重试 %d/%d）",
+                Log.info("HiDPI 2K: 重连镜像失败，%.1f 秒后重试（软重试 %d/%d）",
                          delay, softMirrorRetries, Self.maxSoftMirrorRetries)
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                     self?.repair()
@@ -491,11 +491,11 @@ final class DisplayUnit {
     private func rebuildVirtualDisplay(rotateIdentity: Bool) {
         // 退避期间可能已经睡下去或锁屏了，那就别烧预算
         guard canRepairNow else {
-            Log.info("HiDPI: 跳过重建（睡眠 / 锁屏 / 唤醒静默期）")
+            Log.info("HiDPI 2K: 跳过重建（睡眠 / 锁屏 / 唤醒静默期）")
             return
         }
 
-        Log.info("HiDPI: 重建虚拟屏（第 %d 次，换身份=%@）",
+        Log.info("HiDPI 2K: 重建虚拟屏（第 %d 次，换身份=%@）",
                  consecutiveRebuilds, rotateIdentity ? "是" : "否")
 
         if rotateIdentity {

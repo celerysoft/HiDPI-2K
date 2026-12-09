@@ -13,7 +13,7 @@ final class HelpWindowController: NSWindowController, WKNavigationDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "HiDPI 使用说明"
+        window.title = "HiDPI 2K 使用说明"
         window.center()
         window.setFrameAutosaveName("HiDPIHelpWindow")
         self.init(window: window)

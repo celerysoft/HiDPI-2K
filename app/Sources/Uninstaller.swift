@@ -16,7 +16,7 @@ enum Uninstaller {
         do {
             try SMAppService.mainApp.unregister()
         } catch {
-            Log.info("HiDPI: 注销登录项失败 \(error.localizedDescription)")
+            Log.info("HiDPI 2K: 注销登录项失败 \(error.localizedDescription)")
         }
 
         // 3. 清掉旧版 CLI 残留（如果用户装过）
@@ -60,9 +60,9 @@ enum Uninstaller {
 
         if let errorInfo {
             let message = (errorInfo[NSAppleScript.errorMessage] as? String) ?? "未知错误"
-            Log.info("HiDPI: 清理 ColorSync 描述文件失败 \(message)")
+            Log.info("HiDPI 2K: 清理 ColorSync 描述文件失败 \(message)")
         } else {
-            Log.info("HiDPI: 已解除冻结并清理 ColorSync 描述文件")
+            Log.info("HiDPI 2K: 已解除冻结并清理 ColorSync 描述文件")
         }
     }
 
@@ -71,6 +71,16 @@ enum Uninstaller {
               bundlePath.hasSuffix(".app") else { return }
 
         let pid = ProcessInfo.processInfo.processIdentifier
+
+        // 改名前的产物：应用本体与日志。旧版可能还在跑，先按路径停掉再删，
+        // 否则进程会带着已删除的 inode 继续活着，虚拟屏也留着不放。
+        let previousApp = "/Applications/\(LegacyCleanup.previousAppName).app"
+        let logsDir = ("~/Library/Logs" as NSString).expandingTildeInPath
+        let previousLogs = [Log.previousFileName, Log.previousFileName + ".old"]
+            .map { "\(logsDir)/\($0)" }
+            .map(shellQuote)
+            .joined(separator: " ")
+
         let script = """
         #!/bin/bash
         # 等本进程真正退出（最多 10 秒）
@@ -78,12 +88,14 @@ enum Uninstaller {
             if ! kill -0 \(pid) 2>/dev/null; then break; fi
             sleep 0.1
         done
-        rm -rf \(shellQuote(bundlePath))
-        rm -f "$HOME/Library/Logs/HiDPI.log"
+        pkill -f \(shellQuote(previousApp + "/Contents/MacOS/")) 2>/dev/null || true
+        rm -rf \(shellQuote(previousApp))
+        rm -f \(shellQuote(bundlePath))
+        rm -f \(shellQuote("\(logsDir)/\(Log.fileName)")) \(shellQuote("\(logsDir)/\(Log.fileName).old")) \(previousLogs)
         """
 
         let scriptURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hidpi-uninstall-\(pid).sh")
+            .appendingPathComponent("hidpi2k-uninstall-\(pid).sh")
 
         do {
             try script.write(to: scriptURL, atomically: true, encoding: .utf8)
@@ -91,7 +103,7 @@ enum Uninstaller {
                 [.posixPermissions: 0o755], ofItemAtPath: scriptURL.path
             )
         } catch {
-            Log.info("HiDPI: 写卸载脚本失败 \(error.localizedDescription)")
+            Log.info("HiDPI 2K: 写卸载脚本失败 \(error.localizedDescription)")
             return
         }
 

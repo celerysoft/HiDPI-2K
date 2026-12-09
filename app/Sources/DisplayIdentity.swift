@@ -33,7 +33,7 @@ enum DisplayIdentity {
 
         let assigned = allocate(used: usageCounts(in: store))
         store.set(Int(assigned), forKey: key)
-        Log.info("HiDPI: 为物理屏 %@ 分配身份盐值 %u", identity, assigned)
+        Log.info("HiDPI 2K: 为物理屏 %@ 分配身份盐值 %u", identity, assigned)
         return assigned
     }
 
@@ -64,7 +64,7 @@ enum DisplayIdentity {
                 best = candidate
             }
         }
-        Log.info("HiDPI: 身份盐值已用满 64 个，复用盐值 %d（%d 块屏共用）", best, bestCount + 1)
+        Log.info("HiDPI 2K: 身份盐值已用满 64 个，复用盐值 %d（%d 块屏共用）", best, bestCount + 1)
         return UInt32(best)
     }
 }

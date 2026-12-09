@@ -9,6 +9,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let loginFingerprintKey = "loginItemFingerprint"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 顺序有讲究：先让改名前那个实例退出，再搬偏好，最后才建菜单读偏好。
+        LegacyCleanup.terminatePreviousInstance()
+        // 必须在建菜单之前：菜单要读按屏偏好，读到空域会当成「从未启用过」。
+        // `Preferences.store` 里也有一次兜底调用，这里显式写出来是为了让顺序一目了然。
+        Preferences.migrateLegacyDomainIfNeeded()
         statusBar = StatusBarController(controller: controller)
         registerLoginItem()
     }
@@ -41,9 +46,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             try service.register()
             store.set(current, forKey: Self.loginFingerprintKey)
-            Log.info("HiDPI: 登录项已注册（指纹 %@）", current)
+            Log.info("HiDPI 2K: 登录项已注册（指纹 %@）", current)
         } catch {
-            Log.info("HiDPI: 注册登录项失败 \(error.localizedDescription)")
+            Log.info("HiDPI 2K: 注册登录项失败 \(error.localizedDescription)")
         }
     }
 

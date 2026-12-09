@@ -49,7 +49,9 @@
 static const uint32_t kSerialBase = 0x777001;
 static const uint32_t kSlotCount  = 4;
 static const uint32_t kSaltCount  = 64;
-static NSString *const kDefaultsSuite = @"local.hidpi4k";
+// 必须与 Swift 侧的 Preferences.domainName 保持一致。改名时两边要一起改，
+// 否则桥接层读不到槽位，每块屏都会按 slot 0 算出一个新身份。
+static NSString *const kDefaultsSuite = @"local.hidpi2k";
 
 NSArray<NSNumber *> *VDBSupportedRefreshRates(void) {
     // 144 与物理屏 144Hz 面板实测可以完全一致；其余为常见档位，
@@ -92,7 +94,7 @@ static NSUserDefaults *HDDefaults(void) {
         // 默认盐值 0，与单显示器时代算出的 serialNum 一致
         _identitySalt = 0;
         // 独占一条串行队列承接虚拟屏回调，不把主线程当事件泵
-        _displayQueue = dispatch_queue_create("local.hidpi4k.virtualdisplay",
+        _displayQueue = dispatch_queue_create("local.hidpi2k.virtualdisplay",
                                               DISPATCH_QUEUE_SERIAL);
     }
     return self;

@@ -186,8 +186,8 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         // 状态栏图标只要任一块屏 HiDPI 生效就带小圆点
         statusItem.button?.image = Self.statusImage(active: !running.isEmpty)
         statusItem.button?.toolTip = running.isEmpty
-            ? "HiDPI — 未启用"
-            : "HiDPI — \(running.count) 块屏运行中：" + running.map(\.name).joined(separator: " / ")
+            ? "HiDPI 2K — 未启用"
+            : "HiDPI 2K — \(running.count) 块屏运行中：" + running.map(\.name).joined(separator: " / ")
 
         clearRecoveredFailures(summaries)
     }
@@ -268,7 +268,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
 
     @objc private func deepUninstall() {
         let alert = NSAlert()
-        alert.messageText = "深度卸载 HiDPI？"
+        alert.messageText = "深度卸载 HiDPI 2K？"
         alert.informativeText = """
         将会：
         • 关闭虚拟屏幕，显示器立刻恢复原生分辨率
