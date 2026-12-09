@@ -257,32 +257,64 @@ ad-hoc 签名变化后登录项失效，但 `SMAppService.mainApp.status` 仍返
 
 ## 多显示器改造
 
-结论先写在这里：**多屏方案尚未验证，不要凭结构重构就认为它可用。**
+结论先写在这里：**多屏方案尚未验证，且当前这台机器在「两块外接屏同时在线」时就有系统级故障，与 App 无关。** 打开多屏前必须先解决或绕过该故障。
 
-2026-12-09 15:10 的一次实测：在单屏 HiDPI 正常运行的状态下接入第二台显示器（DELL U2515H，2560 × 1440），整机随后失去响应，只能拔掉显示器才恢复。事后取证：
+### 已确认：故障与 App 无关
 
-| 观察项 | 实际值 | 说明 |
+2026-12-09 15:10 首次暴露：单屏 HiDPI 运行中接入第二台显示器（DELL U2515H，2560 × 1440），整机失去响应，拔屏后恢复。后续做了 5 轮对照实验：
+
+| 条件 | ColorSync 查询 | 结果 |
 |---|---|---|
-| `/Library/ColorSync/Profiles/Displays` 中 `HiDPI *.icc` | 4 个 | 正好等于 4 个身份槽位，没有堆积 |
-| `windowserver.displays.plist` 的 `UsedUUIDs` | 40 条 | 没有失控，与旧版 220 条那种事故不同 |
-| ColorSync 查询频率 | 每约 2.5 秒一次，持续 2 分 42 秒 | 每次重建 3 份设备描述文件（两块物理屏 + 虚拟屏） |
-| WindowServer 模式枚举 | 15:12:14 与 15:13:07 各重枚举一次虚拟屏模式表 | 每次 67 行 `Skip mode` |
-| `kCGSDisplayDisplaySystemStateChanged` | 15:12:14 一秒内 125 条 | seed 原地不动（3166 → 3166），实际状态没变 |
-| App 自身日志 | 该时段无任何记录 | 没有触发重建，不是修复逻辑在打转 |
+| 单屏 S2721DGF，144 Hz | 10 分钟 8 次 | 正常 |
+| 单屏 U2515H，60 Hz | 0 次 / 分钟 | 正常 |
+| 双屏 + HiDPI 虚拟屏运行 | 约 24 次 / 分钟 | 失去响应 |
+| 双屏，App 已退出、虚拟屏已释放 | 24 次 / 分钟 | 循环仍在 |
+| 双屏，HiDPI.app 深度卸载、ICC 清空 | 60 次 / 分钟 | 循环仍在 |
+| 双屏，两屏统一 60 Hz | 60 次 / 分钟 | 循环仍在 |
 
-同时排除了两个可疑项：`--check` 连跑 5 次，`WillReconfigure` 计数保持 0，探活是纯只读；系统内没有 BetterDisplay 一类第三方在争抢镜像关系。
+结论：触发条件只是**两块外接屏同时在线**，与分辨率、刷新率、HiDPI、ICC 均无关。App 退出、App 深度卸载、ICC 文件清空之后循环照旧，因此它不是本 App 引起的。
 
-因此这不是「ICC 池污染」的复发，而是「两块物理屏 + 一块被硬件镜像的虚拟屏」这个拓扑让 WindowServer 反复重枚举虚拟屏模式表，ColorSync 被拖着每 2.5 秒重建一遍设备描述文件。两者现象相似，成因不同。
+故障特征（可直接用于判断复现）：
 
-对改造的直接影响：给每块屏各配一块虚拟屏会变成 2 块物理 + 2 块虚拟、两条硬件镜像链，按上面这次的现象推断风险高于现状。打开多屏之前必须先做隔离实验，至少分三次：
+- `colorsync.useragent` 约 59%、`colorsyncd` 约 41%，合计吃满一个核心；
+- ColorSync 循环周期严格固定为 5.05 秒，子请求间隔按 `0.84 / 1.53 / 0.67 / 2.01` 秒四拍重复，误差在毫秒级；
+- `colorsync.useragent` 采样热点集中在 `__CFBinaryPlistCreateObjectFiltered`，即反复解析同一份二进制 plist；
+- WindowServer 在双屏下会反复重新生成显示模式表（每次 67 行 `Skip mode`），并可能出现 `kCGSDisplayDisplaySystemStateChanged` 风暴（一秒 125 条，seed 不变）；
+- 拔掉任一块屏后数秒内自行恢复，CPU 归零，无需重启。
 
-1. 只接两块物理屏、**不运行**本 App，观察是否出现同样的 ColorSync 循环。用于判断现象是否与本 App 无关。
-2. 运行本 App 但只用原生分辨率（不创建虚拟屏），观察是否稳定。
-3. 创建两块虚拟屏，先用最短的探活间隔和最小模式表，观察 WindowServer 是否进入重枚举循环。
+### 已排除的假设
 
-实验期间保持 `~/Library/Logs/HiDPI.log` 与 `system_profiler SPDisplaysDataType` 的输出留存。判断依据是 ColorSync 查询频率与 `Skip mode` 行数，不是主观卡顿感受。
+| 假设 | 测试方式 | 结论 |
+|---|---|---|
+| ICC 池污染（老版本事故复发） | 查 `HiDPI *.icc` 数量与 `UsedUUIDs` | 4 个 ICC、40 条 UUID，没有堆积，不成立 |
+| App 的修复逻辑在打转 | 查 `~/Library/Logs/HiDPI.log` | 该时段无「重建虚拟屏」记录，不成立 |
+| 探活子进程产生副作用 | `--check` 连跑 5 次，统计 `WillReconfigure` | 计数保持 0，纯只读，不成立 |
+| 第三方显示工具争抢镜像 | 查进程与 `BetterDisplay` 日志 | 系统内无此类进程，不成立 |
+| 刷新率不一致 | 两屏统一到 60 Hz | 周期不变，只是子请求从 4 段变 5 段，不成立 |
+| ICC 文件冲突 | 比对两份 `DELL S2721DGF*.icc` | 均为系统生成的 10 tag 通用描述文件，仅 UUID 不同，不成立 |
 
-改造未完成前必须遵守的两条：
+### 端口拓扑
+
+`ioreg -lw0` 中可确认：
+
+- 外接显示管道为 `dispext0,t8152` 与 `dispext1,t8152`，即支持两块外接屏。
+- 内置 HDMI 口由 `dp2hdmi-gpio0`（`AppleARMIODevice`，`device_type = "dp2hdmi-gpio"`）驱动，**DP→HDMI 转换在机器内部**，不在线材里。因此接在该口的显示器会报告 `"Transport" = {"Upstream"="DP","Downstream"="HDMI"}`，这是正常现象，不代表用了外接转接器。
+- 该路显示器 EDID UUID 为 `10AC72D0-…`（Dell = `10AC`，U2515H 产品号 = `72D0`）。
+
+### 待验证方向
+
+故障特征（反复重读 EDID、反复枚举模式表）与「链路信号裕量不足」高度相似，但**当前证据不支持「线材性能不足」这个流行说法**：同一根 HDMI 线单独带 U2515H 跑 2560 × 1440 @ 60 Hz 完全正常，如果真的不足，单屏就该出问题。仍值得测，因为双屏时 GPU 与供电活动增加，边际线材确实会先失效。
+
+按信息量排序：
+
+1. 把 U2515H 改接 Thunderbolt 的 USB-C → DP 线（U2515H 本身有 DP 输入），S2721DGF 接内置 HDMI。若循环消失，说明问题在 HDMI 转换路径上；若照旧，说明与端口无关。
+2. 只接 S2721DGF 到内置 HDMI 口，U2515H 拔掉。用于判断 HDMI 通路本身是否可靠。
+3. 更换 U2515H 的 HDMI 线（成本最低，信息量最小）。
+4. 在双屏状态下 `sudo killall colorsyncd colorsync.useragent`，观察是否重新自激。已观察到该进程会自行重启并立刻回到循环，预期希望不大。
+
+判定依据统一为 ColorSync 查询频率（正常应为 0 至个位数每分钟）与 `Skip mode` 行数，不看主观卡顿感受。
+
+### 改造前必须遵守的两条
 
 - 身份推导要混入物理屏稳定身份（`CGDisplayCreateUUIDFromDisplayID`，已由 `VirtualDisplayController.identity(of:)` 提供）。两块同为 3840 × 2160 的虚拟屏如果只按几何尺寸推导 `serialNum`，会算出同一个身份。
 - 探活子进程要按显示器分别报告结论，并把每块屏的期望尺寸一起传下去。当前 `--check` 只认一个 `HiDPITarget.framebufferSize`，且「任意一块屏镜像正确」就返回 `ok`，多屏下会漏报。
