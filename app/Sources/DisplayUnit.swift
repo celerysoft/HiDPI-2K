@@ -52,6 +52,9 @@ protocol DisplayUnitHost: AnyObject {
     /// 这块屏在记录布局里的目标原点
     func targetOrigin(for identity: String) -> CGPoint?
 
+    /// 重连其余屏的镜像。某块屏改模式会让别的镜像从属被系统重算，需要重新建立。
+    func unitNeedsMirrorRefresh(_ unit: DisplayUnit)
+
     /// 状态或刷新率变化，需要刷新菜单
     func unitDidUpdate(_ unit: DisplayUnit)
 
@@ -281,6 +284,10 @@ final class DisplayUnit {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
             guard let self, self.state == .hidpi, self.bridge.isActive else { return }
             _ = self.mirror(force: true, origin: self.host?.targetOrigin(for: self.identity))
+            // 改一块屏的模式会让别的硬件镜像从属被系统重算：实测切换本屏刷新率后，
+            // 另一块屏的物理屏会退回它自己记录的小模式（800 × 600 @ 75 Hz），
+            // 画面被面板自己放大。重连一次其余屏的镜像即可恢复。
+            self.host?.unitNeedsMirrorRefresh(self)
             self.host?.unitDidUpdate(self)
         }
         return true

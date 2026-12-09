@@ -1044,6 +1044,14 @@ final class VirtualDisplayController: DisplayUnitHost {
         notifyUpdate()
     }
 
+    func unitNeedsMirrorRefresh(_ unit: DisplayUnit) {
+        guard gate.allowsAction else { return }
+        for other in units.values where other !== unit {
+            guard other.state == .hidpi, other.bridge.isActive else { continue }
+            _ = other.mirror(force: true)
+        }
+    }
+
     func unitNeedsObservationStart(_ unit: DisplayUnit) {
         syncObservation()
     }
@@ -1125,6 +1133,12 @@ struct ProbeSnapshot {
         // 帧缓冲尺寸对了但不是 2 倍逻辑尺寸 = 这个身份被系统降级成 1:1，缩放丢了
         if sizeMatches && !isHiDPI {
             return .notHiDPI
+        }
+        // 硬件镜像从属的像素尺寸应当等于虚拟屏。小于它说明 WindowServer 给这块物理屏
+        // 换了一档小模式（实测切换另一块屏的刷新率会触发，退到 800 × 600），
+        // 面板把画面自己放大，重连镜像才能恢复。
+        if physical.pixelW != virtual.pixelW || physical.pixelH != virtual.pixelH {
+            return .mirrorBroken
         }
         // 真 HiDPI 的判据是「帧缓冲 = 2 倍逻辑尺寸」，同时物理屏必须镜像到这块虚拟屏
         if isHiDPI && physical.mirror == virtual.id {
