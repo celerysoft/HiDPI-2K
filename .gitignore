@@ -1,0 +1,12 @@
+.alma-snapshots
+
+# 构建产物
+app/dist/
+
+# 系统垃圾
+.DS_Store
+*.swp
+
+# 临时目录
+tmp/
+outputs/
