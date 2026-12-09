@@ -105,6 +105,12 @@ cd app
 
 早期版本提供一套命令行守护进程（`install.sh`、`uninstall.sh`、`src/hidpi4k.m`）。守护进程已废弃，`install.sh` 现在只负责清理残留并提示安装 App，`uninstall.sh` 仍然可用。App 启动时也会自动检测并清理 CLI 残留，避免两块虚拟屏同时存在。
 
+## 许可
+
+以 [MIT 许可证](LICENSE) 发布，版权归 celerysoft 所有。
+
+许可证授予的是这份代码的著作权，不涉及 Apple 的接口使用权。App 依赖 `CGVirtualDisplay` 这一未公开接口，编译产物不能提交 Mac App Store 审核，这条限制与选择哪种许可证无关。
+
 ---
 
 修改代码前请阅读 [AGENTS.md](AGENTS.md)，其中包含构建验证、版本约定、提交规范、实现约束与实测结论。
