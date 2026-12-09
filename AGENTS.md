@@ -313,6 +313,14 @@ display 1 px=3840x2160 pt=1920x1080 mirror=5 asleep=0
 
 改名不留残余：`build.sh --install` 与深度卸载都会停掉改名前那个实例、删除 `/Applications/HiDPI.app` 与旧日志。App 启动时也会按旧 bundle ID 让残留实例退出。
 
+**改名会留下一处删不掉的残余：BTM 登录项记录。** 上一轮改名漏了这一步，系统设置的「登录项与扩展」里一直留着一行指向不存在路径的 `HiDPI`。
+
+这条记录只有记录所属的 App 自己能通过 `SMAppService.mainApp.unregister()` 删除，`/private/var/db/com.apple.backgroundtaskmanagement/` 下的 `.btm` 是 root 数据库，`sfltool` 没有单项删除子命令。改名之后旧二进制已经不存在，就再没有调用者。因此**换 bundle ID 之前必须先让旧版执行一次 `unregister()`**，这是改名流程的一步，不能事后补。
+
+已经漏掉时的补救：在原记录路径重建一个同 bundle ID 的临时壳，让它调用 `unregister()` 再删除。实测状态从 `.enabled` 变为 `.notRegistered`，`Disposition` 由 `enabled` 转为 `disabled`，记录不再生效。删除壳之后记录本身仍在数据库里（BTM 故意保留，防止 App 重新出现时静默恢复权限），但已不影响登录项列表。
+
+**不要用 `sfltool resetbtm` 清个别记录**。它清空整个 BTM 数据库：所有后台项目的启用状态重置为默认，用户手动关掉的会被重新打开，且无法恢复（本机无 Time Machine 也无本地快照）。`sfltool <子命令>` 中 `resetbtm`、`archive`、`clear` 不带参数即执行，排查时不要用循环依次调用子命令来「看用法」。
+
 虚拟屏的名字 `HiDPI <宽>x<高>` **保持不变**。它是 ColorSync 的 ICC 文件名来源（`HiDPI 1920x1080-<UUID>.icc`），改名会让同一身份重新生成一份不同文件名的 ICC，留下孤儿。品牌名与这个技术标识不需要一致。
 
 ### 登录项与签名
