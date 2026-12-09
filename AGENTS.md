@@ -349,7 +349,11 @@ ad-hoc 签名变化后登录项失效，但 `SMAppService.mainApp.status` 仍返
 - ICC 文件冲突：两份 `DELL S2721DGF*.icc` 均为系统生成的通用描述文件，仅 UUID 不同；
 - 布局残骸：清理后 ColorSync 循环仍在，只是频率减半；
 - 微信输入法：`WeType` 进程全部退出后查询次数与 CPU 无变化（11 至 12 次 / 分钟、59.8% 至 59.5%）；
-- 卡住的 App：退出 `System Settings` 与 `Activity Monitor` 后同样无变化。
+- 卡住的 App：退出 `System Settings` 与 `Activity Monitor` 后同样无变化；
+- 通用控制：关闭后重接副屏，卡顿立即复现；
+- 动态视频壁纸：终止 `WallpaperAerialsExtension` 后三分钟实测仍为 12 次 / 分钟、59.6% 至 60.0%；
+- 扩展桌面与镜像：切到硬件镜像后查询次数反而升到 14 至 23 次 / 分钟，说明与拓扑模式无关；
+- `launchd` 定时任务：全部 `StartInterval` 中没有 5 秒级别的条目。
 
 补充观察：`killall colorsyncd colorsync.useragent colorsync.displayservices` 之后进程会立刻重启并回到 59% + 41%，说明存在持续的外部触发源，不是进程内部的累积错误。
 
@@ -376,10 +380,16 @@ SF 0x880382 < BLE Personal DuetSync WiFiP2P Owner ApplePay >
 
 结论：无法通过 CLI 有效验证。要证伪或证实，需要在系统设置里关闭「通用控制」，或临时关闭蓝牙（`bluetoothd` 正在持续做 BLE 扫描，Rapport 的发现依赖它）。注意本机鼠标为蓝牙连接的 Logitech Lift，关闭蓝牙会同时失去鼠标。
 
+### 一项待核实的线索
+
+`CGDisplayCopyColorSpace` 对 S2721DGF 返回的色彩空间没有名字，而 U2515H 返回 `kCGColorSpaceSRGB`。同时 `ColorSyncDeviceCopyDeviceInfo` 显示两块屏都未在 ColorSync 中登记。
+
+但日志中每次重建都报 `succeeded`，且 ICC 文件的 mtime 在 12 秒内从 `16:45:41` 前进到 `16:45:52`，说明循环是「反复成功重建」而非「失败重试」。因此「色彩空间为空」是否能作为根因证据，尚未确认；对 HDR 显示器而言无名色彩空间也可能是正常表现。
+
 ### 剩余待测
 
-1. 两块屏设为镜像而非扩展桌面，观察循环是否消失。该结果直接决定多屏 HiDPI 方案的可行性，因为本方案走的就是镜像路径。
-2. 在系统设置中关闭「通用控制」，或在能够接受短暂失去蓝牙鼠标的前提下关闭蓝牙，验证连续互通是否为触发源。
+1. 把壁纸从动态视频换成静态图片。终止 `WallpaperAerialsExtension` 无效，但 `WallpaperAgent` 仍会对每块屏查询，换成静态图能验证「壁纸渲染是否为请求方」。
+2. 安全模式启动，或新建一个临时用户登录，用于判断是否第三方 agent 参与。这是目前唯一还没做过的隔离手段。
 3. 把 U2515H 改接 USB-C → DP 线，S2721DGF 接内置 HDMI，交换两屏的端口路径。
 
 判定依据统一为 ColorSync 查询频率（正常应为 0 至个位数每分钟）与 `Skip mode` 行数，不看主观卡顿感受。
