@@ -10,3 +10,6 @@ app/dist/
 # 临时目录
 tmp/
 outputs/
+
+# 本地调研与草稿，不纳入版本管理
+local/
