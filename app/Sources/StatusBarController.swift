@@ -142,16 +142,15 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         let submenu = NSMenu()
         submenu.autoenablesItems = false
 
-        // 一个子菜单里的两段内容共用一个制表位：数值左对齐，后面的「·」与「Hz」
-        // 落在同一列，竖着扫读时能对齐。制表位按本子菜单最宽的一项算，
-        // 不同屏、不同档位数量下都自动对齐。
+        // 两段各自对齐：分辨率段让「·」上下成列，刷新率段让「H」上下成列。
+        // 两段之间不要求落在同一列 —— 它们是两类信息，各自对齐就够扫读了。
         var rows: [MenuRow] = []
 
         // 系统档位优先列出。没有系统档位时退回原来的两项式菜单，
         // 保留虚拟屏路径 —— 那是没有原生能力的面板唯一的选择。
         if let native = summary.native, native.isNativeAvailable, let nativeSize = native.nativeSize {
             rows.append(MenuRow(leading: "\(nativeSize.width) × \(nativeSize.height)",
-                                trailing: "原始分辨率",
+                                trailing: "· 原始分辨率",
                                 action: #selector(selectState(_:)),
                                 object: ScreenMenuTarget(identity: summary.identity, state: .native),
                                 isOn: !native.isHiDPIActive))
@@ -162,7 +161,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
                     && native.currentWidth == mode.width
                     && native.currentHeight == mode.height
                 rows.append(MenuRow(leading: "\(mode.width) × \(mode.height)",
-                                    trailing: "HiDPI 放大 \(percent)%",
+                                    trailing: "· HiDPI 放大 \(percent)%",
                                     action: #selector(selectNativeMode(_:)),
                                     object: ScreenMenuTarget(identity: summary.identity,
                                                              nativeSize: (mode.width, mode.height)),
@@ -198,10 +197,14 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
                                     object: ScreenMenuTarget(identity: summary.identity, hz: hz),
                                     isOn: abs(hz - activeRate) < 0.5))
         }
-        // 刷新率与分辨率共用同一列：「Hz」对齐到「·」下面。
-        let tabLocation = Self.tabStop(for: rows + rateRows)
-        for row in rows + rateRows {
-            submenu.addItem(makeItem(from: row, tabLocation: tabLocation))
+        // 每段用自己的制表位，互不影响。
+        let sizeTab = Self.tabStop(for: rows)
+        let rateTab = Self.tabStop(for: rateRows)
+        for row in rows {
+            submenu.addItem(makeItem(from: row, tabLocation: sizeTab))
+        }
+        for row in rateRows {
+            submenu.addItem(makeItem(from: row, tabLocation: rateTab))
         }
 
         if rates.isEmpty {
