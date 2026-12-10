@@ -8,6 +8,7 @@ enum Preferences {
     private static let legacyRestoreKey = "restoreHiDPIOnLaunch"
     private static let everEnabledKey = "hasEverEnabledHiDPI"
     private static let refreshRatePrefix = "refreshRate."
+    private static let nativeRefreshRatePrefix = "nativeRefreshRate."
     private static let enabledPrefix = "enabled."
     private static let namePrefix = "displayName."
     private static let mainIdentityKey = "mainDisplayIdentity"
@@ -103,7 +104,8 @@ enum Preferences {
         guard !old.isEmpty, !new.isEmpty, old != new else { return }
         let store = store
 
-        for prefix in [enabledPrefix, refreshRatePrefix, namePrefix, nativeSizePrefix] {
+        for prefix in [enabledPrefix, refreshRatePrefix, nativeRefreshRatePrefix,
+                       namePrefix, nativeSizePrefix] {
             guard let value = store.object(forKey: prefix + old) else { continue }
             if store.object(forKey: prefix + new) == nil {
                 store.set(value, forKey: prefix + new)
@@ -121,7 +123,17 @@ enum Preferences {
 
     // MARK: - 刷新率
 
-    /// 这块屏选定的刷新率。从未设置过时返回 nil，由调用方按面板当前刷新率推导档位。
+    // 两条路径各存一套档位，键名不同：
+    //
+    // - `refreshRate.<身份>`：虚拟屏声明的刷新率。它写进虚拟屏的模式表，受本实现
+    //   的档位列表约束，与面板原生分辨率的能力无关。
+    // - `nativeRefreshRate.<身份>`：系统原生档位的刷新率。它是系统设置，可用档位由
+    //   当前生效的那一档决定，同一块面板在不同逻辑尺寸下的可选档位并不相同。
+    //
+    // 不能共用一份：两者可用集合不同，共用会让「原生下选 120」把虚拟屏也钉到 120，
+    // 或者反过来让原生模式收到一个它这一档根本没有的档位。
+
+    /// 虚拟屏路径选定的刷新率。从未设置过时返回 nil，由调用方按面板当前刷新率推导档位。
     static func refreshRate(for identity: String) -> Double? {
         let hz = store.double(forKey: refreshRatePrefix + identity)
         return hz > 0 ? hz : nil
@@ -129,6 +141,16 @@ enum Preferences {
 
     static func setRefreshRate(_ hz: Double, for identity: String) {
         store.set(hz, forKey: refreshRatePrefix + identity)
+    }
+
+    /// 系统原生档位选定的刷新率。从未设置过时返回 nil，由调用方按当前模式推导。
+    static func nativeRefreshRate(for identity: String) -> Double? {
+        let hz = store.double(forKey: nativeRefreshRatePrefix + identity)
+        return hz > 0 ? hz : nil
+    }
+
+    static func setNativeRefreshRate(_ hz: Double, for identity: String) {
+        store.set(hz, forKey: nativeRefreshRatePrefix + identity)
     }
 
     // MARK: - 显示器名称

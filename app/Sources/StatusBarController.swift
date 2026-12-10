@@ -398,7 +398,7 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         alert.messageText = "深度卸载 HiDPI 2K？"
         alert.informativeText = """
         将会：
-        • 关闭虚拟屏幕，显示器立刻恢复原生分辨率
+        • 关闭虚拟屏幕
         • 移除登录项和偏好设置
         • 删除本 App 本体与日志
         • 清理旧版本遗留的色彩描述文件（旧版本冻结过的话先解除冻结，需要管理员密码）
@@ -409,8 +409,21 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         alert.addButton(withTitle: "深度卸载")
         alert.addButton(withTitle: "取消")
 
+        // 系统原生档位是系统设置，删掉 App 也不会改回来。默认勾上，
+        // 卸载才真的回到安装前状态；不勾则保留当前 HiDPI，供以后重装继续用。
+        let restore = NSButton(checkboxWithTitle: "卸载后恢复原始分辨率",
+                               target: nil, action: nil)
+        restore.state = .on
+        restore.toolTip = "系统原生 HiDPI 档位是系统设置。不勾选时，删掉 App 后屏幕会继续停在当前 HiDPI 档位。"
+        restore.sizeToFit()
+        var frame = restore.frame
+        frame.size.width = max(frame.width, 280)
+        restore.frame = frame
+        alert.accessoryView = restore
+
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        Uninstaller.performAndQuit(controller: controller)
+        Uninstaller.performAndQuit(controller: controller,
+                                   restoreOriginalResolution: restore.state == .on)
     }
 
     private func alert(title: String, message: String, style: NSAlert.Style) {

@@ -8,9 +8,20 @@ import ServiceManagement
 /// ColorSync 描述文件（旧版本换身份号造成的，不删会一直拖慢 colorsyncd）。
 enum Uninstaller {
 
-    static func performAndQuit(controller: VirtualDisplayController) {
-        // 1. 先释放虚拟屏，让屏幕立刻回到原生分辨率
+    /// `restoreOriginalResolution` 为真时，卸载前把跑在系统原生 HiDPI 上的屏切回原始
+    /// 分辨率。虚拟屏路径由 `shutdown()` 自动恢复；原生档位是系统设置，删掉 App 不会
+    /// 改回来，才需要这一项。
+    static func performAndQuit(controller: VirtualDisplayController,
+                               restoreOriginalResolution: Bool) {
+        // 1. 先释放虚拟屏，让屏幕立刻回到原始分辨率
         controller.shutdown()
+
+        // 1.1 系统原生档位要显式改回。等一会儿再读：虚拟屏刚释放时
+        //     WindowServer 还没把物理屏摆回桌面，此刻读到的模式表属于虚拟屏。
+        if restoreOriginalResolution {
+            Thread.sleep(forTimeInterval: 0.8)
+            controller.restoreOriginalResolution()
+        }
 
         // 2. 注销登录项
         do {

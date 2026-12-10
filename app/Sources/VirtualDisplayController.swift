@@ -154,8 +154,14 @@ final class VirtualDisplayController: DisplayUnitHost {
                 state: state,
                 refreshRate: unit?.refreshRate
                     ?? (native?.isHiDPIActive == true ? Double(native?.currentRefreshRate ?? 0) : 0),
+                // 待生效档位跟着当前路径走：原生档位与虚拟屏各有一套偏好，
+                // 拿错一套会让菜单在另一条路径的档位上打勾。
                 preferredRefreshRate: unit?.preferredRefreshRate
-                    ?? resolvedRefreshRate(for: target.displayID, identity: target.identity),
+                    ?? (native?.isHiDPIActive == true
+                        ? Double(preferredNativeRefreshRate(for: target.displayID,
+                                                           identity: target.identity,
+                                                           capability: native))
+                        : virtualRefreshRate(for: target.displayID, identity: target.identity)),
                 maxRefreshRate: maxRefreshRate(for: target.displayID, identity: target.identity),
                 native: native
             )
@@ -386,7 +392,9 @@ final class VirtualDisplayController: DisplayUnitHost {
 
         // 带上这块屏存下的档位。早前这里不传，`apply` 取了档位表里最高的一档，
         // 用户选的 60Hz 在启用后会被静默改成 144Hz。
-        let hz = preferredRefreshRate(for: displayID, identity: target.identity)
+        let hz = preferredNativeRefreshRate(for: displayID, identity: target.identity,
+                                           target: (Self.preferredNativeWidth,
+                                                    Self.preferredNativeHeight))
         let swapped = NativeHiDPI.apply(width: Self.preferredNativeWidth,
                                        height: Self.preferredNativeHeight,
                                        refreshRate: hz,
@@ -437,8 +445,9 @@ final class VirtualDisplayController: DisplayUnitHost {
                 guard let self,
                       let current = self.physicalDisplay(for: identity) else { return }
                 NativeHiDPI.apply(width: width, height: height,
-                                  refreshRate: self.preferredRefreshRate(for: current.displayID,
-                                                                         identity: identity),
+                                  refreshRate: self.preferredNativeRefreshRate(
+                                    for: current.displayID, identity: identity,
+                                    target: (width, height)),
                                   to: current.displayID)
                 self.notifyUpdate()
             }
@@ -448,7 +457,9 @@ final class VirtualDisplayController: DisplayUnitHost {
         }
 
         NativeHiDPI.apply(width: width, height: height,
-                          refreshRate: preferredRefreshRate(for: target.displayID, identity: identity),
+                          refreshRate: preferredNativeRefreshRate(for: target.displayID,
+                                                                 identity: identity,
+                                                                 target: (width, height)),
                           to: target.displayID)
         Preferences.setEnabled(true, for: identity)
         notifyUpdate()
@@ -670,7 +681,7 @@ final class VirtualDisplayController: DisplayUnitHost {
             panelKey: target.panelKey,
             salt: DisplayIdentity.salt(for: target.identity),
             framebufferSize: HiDPITarget.framebufferSize,
-            refreshRate: resolvedRefreshRate(for: target.displayID, identity: target.identity),
+            refreshRate: virtualRefreshRate(for: target.displayID, identity: target.identity),
             host: self
         )
         units[target.identity] = unit
@@ -862,20 +873,42 @@ final class VirtualDisplayController: DisplayUnitHost {
             }
             guard !gate.isSuspended else {
                 // 睡眠与锁屏期间改显示配置不生效，与虚拟屏路径一致：先记意愿，不硬来。
-                Preferences.setRefreshRate(hz, for: identity)
+                Preferences.setNativeRefreshRate(hz, for: identity)
                 notifyUpdate()
                 return true
             }
             let wanted = Int(hz.rounded())
             let ok = NativeHiDPI.applyRefreshRate(wanted, on: target.displayID)
             if ok {
-                Preferences.setRefreshRate(hz, for: identity)
+                Preferences.setNativeRefreshRate(hz, for: identity)
                 Log.info("HiDPI 2K: %@ 的系统 HiDPI 档位切到 %d Hz", target.name, wanted)
             } else {
                 Log.info("HiDPI 2K: %@ 的系统 HiDPI 档位切到 %d Hz 失败", target.name, wanted)
             }
             notifyUpdate()
             return ok
+        }
+
+        // 面板有原生档位、但当前还在原始分辨率或别的尺寸上：只记下原生档位的偏好，
+        // 启用 HiDPI 时由 `switchToNative` 带进模式切换。这里不能落到下面的虚拟屏
+        // 分支 —— 那会把档位写进虚拟屏那一套键，原生启用时读不到。
+        //
+        // 判据必须是「虚拟屏没在跑」而不是「单元不存在」：从虚拟屏切到原生之后，
+        // 单元仍在 `units` 里，状态是 `.native`、桥接已停用。
+        let virtualRunning = units[identity].map { $0.state == .hidpi || $0.bridge.isActive } ?? false
+        if !virtualRunning,
+           let target = physicalDisplay(for: identity),
+           let native = nativeCapability(of: target.displayID),
+           native.isNativeAvailable, !native.isHiDPIActive {
+            let available = native.modes.first {
+                $0.width == Self.preferredNativeWidth
+            }?.refreshRates ?? []
+            if !available.isEmpty, !available.contains(where: { abs(Double($0) - hz) < 1 }) {
+                return false
+            }
+            Preferences.setNativeRefreshRate(hz, for: identity)
+            notifyUpdate()
+            return true
         }
 
         // 菜单已经按面板上限过滤过，这里再挡一次：超过面板原生档位的声明会被系统
@@ -898,18 +931,58 @@ final class VirtualDisplayController: DisplayUnitHost {
         return unit.setRefreshRate(hz)
     }
 
-    /// 这块屏该用的原生刷新率（取整）。`switchToNative` 与 `applyNativeMode` 共用，
+    /// 这块屏该用的原生档位刷新率（取整）。`switchToNative` 与 `applyNativeMode` 共用，
     /// 两处都要把偏好带进模式切换，否则选了档位也不生效。
-    private func preferredRefreshRate(for displayID: CGDirectDisplayID, identity: String) -> Int {
-        Int(resolvedRefreshRate(for: displayID, identity: identity).rounded())
+    ///
+    /// 可用集合是当前生效那一档自己声明的刷新率，不是面板原生分辨率那一组：
+    /// 实测 S2721DGF 的 2560 × 1440 有 144/120/90/60，1920 × 1080 HiDPI 只有 144/120/60。
+    /// 存下的值不在集合内时向下取最近一档，取不到再退到当前模式。
+    /// `target` 非空时按目标档位自己的刷新率表裁剪（切换之前当前模式还是 1:1，
+    /// 读不到目标档的档位）；为空时用当前生效档位的表。
+    private func preferredNativeRefreshRate(for displayID: CGDirectDisplayID,
+                                            identity: String,
+                                            capability: NativeHiDPI.Capability? = nil,
+                                            target: (width: Int, height: Int)? = nil) -> Int {
+        let snapshot = capability ?? nativeCapability(of: displayID)
+        let available: [Int]
+        if let target {
+            available = snapshot?.modes.first {
+                $0.width == target.width && $0.height == target.height
+            }?.refreshRates ?? []
+        } else {
+            available = snapshot?.currentRefreshRates ?? []
+        }
+
+        if let stored = Preferences.nativeRefreshRate(for: identity), stored > 0 {
+            if available.isEmpty {
+                return Int(stored.rounded())
+            }
+            if let matched = available.filter({ Double($0) <= stored + 0.5 }).max() {
+                return matched
+            }
+            // 存的值比这一档能给的都高：夹到最低可用档，避免整轮切换失败。
+            if let lowest = available.min() { return lowest }
+        }
+
+        let current = capability?.currentRefreshRate ?? 0
+        if current > 0 {
+            if let matched = available.filter({ $0 <= current }).max() { return matched }
+            if available.isEmpty { return current }
+            if let nearest = available.min(by: { abs($0 - current) < abs($1 - current) }) {
+                return nearest
+            }
+        }
+        return Int(Preferences.fallbackRefreshRate)
     }
 
-    /// 这块屏该用哪一档刷新率。
+    /// 虚拟屏路径该用哪一档刷新率。
     ///
     /// 优先级：用户显式选过的值 → 面板当前刷新率向下取最接近的档位。
     /// 不能统一钉到最高档：60Hz 面板声明 144Hz 只会被系统拒绝或降级。
-    private func resolvedRefreshRate(for displayID: CGDirectDisplayID,
-                                     identity: String) -> Double {
+    ///
+    /// 与原生档位的档位表分开存储，见 `Preferences` 的「刷新率」一节。
+    private func virtualRefreshRate(for displayID: CGDirectDisplayID,
+                                    identity: String) -> Double {
         let ceiling = maxRefreshRate(for: displayID, identity: identity)
         // 存的值可能来自旧版本（那会儿没按面板上限过滤），一律夹到上限之内
         if let stored = Preferences.refreshRate(for: identity) {
@@ -973,11 +1046,14 @@ final class VirtualDisplayController: DisplayUnitHost {
     /// 这块屏当前可选的刷新率档位：固定档位里不超过面板上限的那些。
     func selectableRefreshRates(for displayID: CGDirectDisplayID,
                                 identity: String) -> [Double] {
-        // 系统原生 HiDPI 下，可用档位由当前生效的那一档模式决定。面板原生分辨率
-        // 有的档位未必出现在分数档上（S2721DGF 的 1080p HiDPI 缺 90Hz），
-        // 按面板上限列会给出一按就降级的选项。
-        if let native = nativeCapability(of: displayID), native.isHiDPIActive {
-            let declared = native.currentRefreshRates
+        // 面板有原生档位时，可用档位由原生模式表决定。当前生效的那一档优先；
+        // 还没切过去时按默认目标档（1080p HiDPI）的表。
+        // 不能沿用面板原始分辨率那一组：S2721DGF 的 2560 × 1440 有 90 Hz，
+        // 1080p HiDPI 没有，按面板上限列会给出一按就降级的选项。
+        if let native = nativeCapability(of: displayID), native.isNativeAvailable {
+            let declared = native.isHiDPIActive
+                ? native.currentRefreshRates
+                : (native.modes.first { $0.width == Self.preferredNativeWidth }?.refreshRates ?? [])
             let matched = RefreshRates.selectable.filter { hz in
                 declared.contains { abs(Double($0) - hz) < 1 }
             }
@@ -1372,6 +1448,39 @@ final class VirtualDisplayController: DisplayUnitHost {
 
     private func notifyUpdate() {
         delegate?.displayControllerDidUpdate(self)
+    }
+
+    /// 把所有跑在系统原生 HiDPI 上的屏改回原始分辨率。深度卸载用。
+    ///
+    /// 虚拟屏路径由 `shutdown()` 释放后自动恢复，不需要这里处理。系统原生档位是系统
+    /// 设置，删掉 App 也不会改回来，必须显式切回，否则卸载后屏幕一直停在 HiDPI。
+    ///
+    /// 必须在 `shutdown()` 之后调用：物理屏还在镜像虚拟屏时，读到的模式表属于虚拟屏，
+    /// 拿不到自己的原生尺寸。
+    @discardableResult
+    func restoreOriginalResolution() -> Int {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 32)
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(32, &ids, &count) == .success else { return 0 }
+
+        var restored = 0
+        for index in 0..<Int(count) {
+            let displayID = ids[index]
+            guard CGDisplayMirrorsDisplay(displayID) == kCGNullDirectDisplay,
+                  let capability = NativeHiDPI.capability(of: displayID),
+                  capability.currentIsHiDPI,
+                  let nativeSize = capability.nativeSize else { continue }
+
+            if NativeHiDPI.applyLogical(width: nativeSize.width, height: nativeSize.height,
+                                        hiDPI: false, to: displayID) {
+                restored += 1
+                Log.info("HiDPI 2K: 卸载前把 displayID %u 恢复为 %d × %d",
+                         displayID, nativeSize.width, nativeSize.height)
+            } else {
+                Log.info("HiDPI 2K: 卸载前恢复 displayID %u 的原始分辨率失败", displayID)
+            }
+        }
+        return restored
     }
 
     /// 退出前清理，让所有显示器立刻回到原生
