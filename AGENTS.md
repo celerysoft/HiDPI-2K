@@ -44,12 +44,14 @@ cd app
 ./build.sh --install    # 构建并安装到 /Applications，随后启动
 ```
 
-`build.sh` 启用 `set -euo pipefail`，每次全量清理并重建 `dist/`。代码量约 2000 行，全量构建约 3 秒，不引入增量编译。
+`build.sh` 启用 `set -euo pipefail`，每次全量重建。代码量约 2500 行，全量构建约 6 秒，不引入增量编译。
+
+两种模式的产物位置不同：不带参数时落在 `app/dist/`；带 `--install` 时在 `mktemp -d` 出的临时目录里组装，用 `ditto` 复制到 `/Applications`，退出时由 `trap` 删除临时目录。安装模式不再在仓库里留副本，`app/dist/` 也不参与该流程。
 
 代码改动完成后验证以下三项，缺少任一项不视为通过：
 
 1. `./build.sh` 退出码为 0，且无弃用警告。
-2. `codesign --verify --verbose=2 "dist/HiDPI 2K.app"` 输出 `valid on disk` 与 `satisfies its Designated Requirement`。
+2. `codesign --verify --verbose=2 "dist/HiDPI 2K.app"` 输出 `valid on disk` 与 `satisfies its Designated Requirement`（`--install` 模式下构建脚本已自检同一项，看输出即可）。
 3. 实际启动一次，确认菜单栏图标出现、切换 HiDPI 生效。涉及显示的改动必须在真实显示器上验证，`system_profiler SPDisplaysDataType` 可直接查看虚拟屏与镜像状态。
 
 `--install` 会先终止正在运行的旧版本。测试期间若不替换 `/Applications` 中的正式版本，使用 `./build.sh` 构建后执行 `open "dist/HiDPI 2K.app"`。

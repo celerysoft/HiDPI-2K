@@ -22,7 +22,7 @@ cd app
 ./build.sh --install      # 构建并安装到 /Applications，安装后自动启动
 ```
 
-仅构建不安装时执行 `./build.sh`，产物位于 `app/dist/HiDPI 2K.app`。
+仅构建不安装时执行 `./build.sh`，产物位于 `app/dist/HiDPI 2K.app`。`--install` 在临时目录中构建，装入 `/Applications` 后立即删除临时副本，仓库内不留第二份。
 
 从旧版本升级时不必先手动卸载：`--install` 会停掉改名前那个实例，删掉 `/Applications/HiDPI.app` 与旧日志，再装上新名字。按屏偏好、刷新率档位与显示器身份一并沿用，不会重新分配。
 

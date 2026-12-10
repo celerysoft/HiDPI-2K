@@ -2,25 +2,36 @@
 # 构建 HiDPI 2K.app
 #
 #   ./build.sh              # 构建到 dist/HiDPI 2K.app
-#   ./build.sh --install    # 构建并安装到 /Applications，然后启动
+#   ./build.sh --install    # 构建并安装到 /Applications，然后启动；仓库内不留副本
 set -euo pipefail
 cd "$(dirname "$0")"
 
 APP_NAME="HiDPI 2K"
 # 改名前的应用名。安装时一并清掉，避免 /Applications 里并排两个图标。
 OLD_APP_NAME="HiDPI"
-BUNDLE="dist/$APP_NAME.app"
 INSTALL_USER="/Applications/$APP_NAME.app"
 INSTALL=0
 [ "${1:-}" = "--install" ] && INSTALL=1
 
+# 安装模式在临时目录里组装，装完即删，不在仓库里留副本。
+# 开发模式仍然落在 dist/，方便直接 open 试用。
+if [ "$INSTALL" = "1" ]; then
+    BUILD_ROOT=$(mktemp -d)
+else
+    BUILD_ROOT="dist"
+fi
+BUNDLE="$BUILD_ROOT/$APP_NAME.app"
+
+CLEANUP_DIRS=()
+[ "$INSTALL" = "1" ] && CLEANUP_DIRS+=("$BUILD_ROOT")
+
 echo "==> 清理"
-rm -rf dist
+rm -rf dist "$BUNDLE"
 mkdir -p "$BUNDLE/Contents/MacOS" "$BUNDLE/Contents/Resources"
 
 echo "==> 编译 ObjC 桥接层"
 OBJ_DIR=$(mktemp -d)
-trap 'rm -rf "$OBJ_DIR"' EXIT
+trap 'rm -rf "$OBJ_DIR" ${CLEANUP_DIRS[@]+"${CLEANUP_DIRS[@]}"}' EXIT
 clang -c -O2 -fobjc-arc \
       -mmacosx-version-min=13.0 \
       Sources/VirtualDisplayBridge.m \
@@ -82,11 +93,13 @@ if [ "$INSTALL" = "1" ]; then
     rm -rf "/Applications/$OLD_APP_NAME.app"
     rm -f "$HOME/Library/Logs/$OLD_APP_NAME.log" "$HOME/Library/Logs/$OLD_APP_NAME.log.old"
     rm -rf "$INSTALL_USER"
-    cp -R "$BUNDLE" "$INSTALL_USER"
+    # ditto 保留权限与扩展属性，cp -R 在部分系统上会丢掉签名附属数据
+    ditto "$BUNDLE" "$INSTALL_USER"
     echo "==> 启动"
     open "$INSTALL_USER"
     echo
     echo "已安装并启动：$INSTALL_USER"
+    echo "仓库内不留副本，临时构建目录已删除：${BUILD_ROOT}"
 else
     echo
     echo "构建完成：$BUNDLE"
