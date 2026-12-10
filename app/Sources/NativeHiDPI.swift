@@ -44,6 +44,17 @@ enum NativeHiDPI {
 
         var isHiDPIActive: Bool { currentIsHiDPI }
         var isNativeAvailable: Bool { !modes.isEmpty }
+
+        /// 当前生效的原生 HiDPI 档位自己支持的刷新率；不在原生 HiDPI 时为空。
+        ///
+        /// 不能拿面板原生分辨率那一组的上限代替：实测 S2721DGF 的 2560 × 1440 有
+        /// 144/120/90/60，而 1920 × 1080 HiDPI 只有 144/120/60。按面板上限列档位会
+        /// 给出选了也要降级的选项。
+        var currentRefreshRates: [Int] {
+            guard currentIsHiDPI else { return [] }
+            return modes.first { $0.width == currentWidth && $0.height == currentHeight }?
+                .refreshRates ?? []
+        }
     }
 
     // MARK: - SkyLight
@@ -214,6 +225,53 @@ enum NativeHiDPI {
 
     // MARK: - 切换
 
+    /// 在一组候选模式里挑刷新率：精确命中优先，否则取与目标差值最小的一档，
+    /// 差值相同时取较高档（画面更流畅）。候选为空时返回 nil。
+    private static func pickRate(_ candidates: [RawMode], wanted: Int) -> RawMode? {
+        guard !candidates.isEmpty else { return nil }
+        if let exact = candidates.first(where: { $0.refreshRate == wanted }) { return exact }
+        return candidates.min { left, right in
+            let leftDelta = abs(left.refreshRate - wanted)
+            let rightDelta = abs(right.refreshRate - wanted)
+            return leftDelta == rightDelta
+                ? left.refreshRate > right.refreshRate
+                : leftDelta < rightDelta
+        }
+    }
+
+    /// 提交一次模式切换。`revertTo` 非空时，切完发现落点不对就退回去。
+    private static func commit(_ target: RawMode, on displayID: CGDirectDisplayID,
+                               revertTo previous: RawMode?) -> Bool {
+        guard let api else { return false }
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success else { return false }
+        guard api.configureMode(config, displayID, target.number) == .success else {
+            CGCancelDisplayConfiguration(config)
+            return false
+        }
+        guard CGCompleteDisplayConfiguration(config, .permanently) == .success else { return false }
+        guard let previous else { return true }
+        return verify(target, on: displayID, revertTo: previous)
+    }
+
+    /// 校验落点。系统有时接受配置却不生效，或落到同尺寸的 1:1 变体上：
+    /// 两种情况都要退回原模式，不能把界面缩放弄丢。
+    private static func verify(_ target: RawMode, on displayID: CGDirectDisplayID,
+                               revertTo previous: RawMode) -> Bool {
+        guard let number = currentModeNumber(displayID),
+              let applied = readModes(displayID).first(where: { $0.number == number }) else {
+            return true  // 读不回来不下结论，按成功处理
+        }
+        if applied.width == target.width, applied.height == target.height,
+           applied.isHiDPI == target.isHiDPI {
+            return true
+        }
+        Log.info("HiDPI 2K: 模式切换落到了 " + "\(applied.width) × \(applied.height)"
+                 + (applied.isHiDPI ? " HiDPI" : " 非 HiDPI") + "，退回原模式")
+        _ = commit(previous, on: displayID, revertTo: nil)
+        return false
+    }
+
     /// 切到原生 HiDPI 档位。
     ///
     /// 与虚拟屏不同，原生模式是系统设置：App 退出后仍然生效，重启后由系统恢复，
@@ -221,7 +279,7 @@ enum NativeHiDPI {
     /// 与用户在系统设置里改分辨率的预期不一致，所以提交为 `.permanently`。
     @discardableResult
     static func apply(_ mode: Mode, to displayID: CGDirectDisplayID, refreshRate hz: Int? = nil) -> Bool {
-        guard let api, displayID != kCGNullDirectDisplay else { return false }
+        guard displayID != kCGNullDirectDisplay else { return false }
         let wanted = hz ?? mode.maxRefreshRate
 
         // 模式号每次重建模式表都可能变，不能缓存，必须现查。
@@ -230,23 +288,41 @@ enum NativeHiDPI {
                 && $0.width == mode.width && $0.height == mode.height
                 && $0.pixelsWide == mode.backingWidth
         }
-        guard let target = candidates.first(where: { $0.refreshRate == wanted })
-                ?? candidates.max(by: { $0.refreshRate < $1.refreshRate }) else { return false }
+        guard let target = pickRate(candidates, wanted: wanted) else { return false }
+        return commit(target, on: displayID, revertTo: nil)
+    }
 
-        var config: CGDisplayConfigRef?
-        guard CGBeginDisplayConfiguration(&config) == .success else { return false }
-        guard api.configureMode(config, displayID, target.number) == .success else {
-            CGCancelDisplayConfiguration(config)
-            return false
+    /// 给当前生效的原生 HiDPI 档位换刷新率，不改逻辑尺寸。
+    ///
+    /// 原生 HiDPI 下没有单元、没有虚拟屏，偏好里存下的档位不会自己生效，
+    /// 必须显式改系统模式。当前不在原生 HiDPI 时返回 false，由调用方决定是否换路径。
+    @discardableResult
+    static func applyRefreshRate(_ hz: Int, on displayID: CGDirectDisplayID) -> Bool {
+        guard displayID != kCGNullDirectDisplay,
+              let number = currentModeNumber(displayID) else { return false }
+        let modes = readModes(displayID)
+        guard let current = modes.first(where: { $0.number == number }), current.isHiDPI
+        else { return false }
+
+        // 同一逻辑尺寸下可能有多条记录（帧缓冲不同的缩放变体），只取与当前帧缓冲
+        // 相同的那一组，否则切过去会变成 1:1 或换掉 HiDPI 档位。
+        let candidates = modes.filter {
+            $0.isSafe && $0.isHiDPI
+                && $0.width == current.width && $0.height == current.height
+                && $0.pixelsWide == current.pixelsWide && $0.pixelsHigh == current.pixelsHigh
         }
-        return CGCompleteDisplayConfiguration(config, .permanently) == .success
+        guard let target = pickRate(candidates, wanted: hz) else { return false }
+        guard target.number != current.number else { return true }  // 已经是这一档
+
+        return commit(target, on: displayID, revertTo: current)
     }
 
     /// 切到「看起来像 width × height」的原生 HiDPI。
     @discardableResult
-    static func apply(width: Int, height: Int, to displayID: CGDirectDisplayID) -> Bool {
+    static func apply(width: Int, height: Int, refreshRate hz: Int? = nil,
+                      to displayID: CGDirectDisplayID) -> Bool {
         guard let mode = findMode(width: width, height: height, on: displayID) else { return false }
-        return apply(mode, to: displayID)
+        return apply(mode, to: displayID, refreshRate: hz)
     }
 
     /// 切到任意逻辑尺寸，HiDPI 或 1:1 均可。
