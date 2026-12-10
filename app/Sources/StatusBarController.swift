@@ -8,11 +8,17 @@ private final class ScreenMenuTarget: NSObject {
     let identity: String
     let state: DisplayState?
     let hz: Double?
+    /// 原生档位的逻辑尺寸
+    let nativeSize: (width: Int, height: Int)?
 
-    init(identity: String, state: DisplayState? = nil, hz: Double? = nil) {
+    init(identity: String,
+         state: DisplayState? = nil,
+         hz: Double? = nil,
+         nativeSize: (width: Int, height: Int)? = nil) {
         self.identity = identity
         self.state = state
         self.hz = hz
+        self.nativeSize = nativeSize
     }
 }
 
@@ -81,6 +87,11 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         }
         for summary in summaries {
             let parent = NSMenuItem(title: summary.name, action: nil, keyEquivalent: "")
+            // 屏名与说明分两行：说明行跟着它所属的屏，不塞进第一行总概述。
+            parent.attributedTitle = Self.displayTitle(
+                name: summary.name,
+                detail: StatusRowText.screenLine(statusScreens([summary])[0])
+            )
             parent.submenu = screenSubmenu(for: summary)
             menu.addItem(parent)
         }
@@ -94,7 +105,9 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         enableAll.isEnabled = summaries.contains { $0.state != .hidpi }
         menu.addItem(enableAll)
 
-        let disableAll = NSMenuItem(title: "全部切回原生",
+        // 「原始分辨率」指显示器自己的像素分辨率，与「系统 HiDPI」是两回事。
+        // 菜单项不能写「切回原生」——那会和「原生 HiDPI」混成同一个词。
+        let disableAll = NSMenuItem(title: "全部恢复原始分辨率",
                                     action: #selector(disableAllHiDPI), keyEquivalent: "")
         disableAll.target = self
         disableAll.isEnabled = summaries.contains { $0.state == .hidpi }
@@ -118,18 +131,49 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         menu.addItem(uninstallItem)
     }
 
-    /// 单块屏的子菜单：分辨率互斥勾选 + 刷新率互斥勾选。
+    /// 单块屏的子菜单。
+    ///
+    /// 结构：分辨率档位 → 刷新率。当前走哪条路径、用的是哪个尺寸、多少 Hz，
+    /// 都写在屏名下面那行说明里（见 `displayTitle(name:detail:)`），这里不再重复。
+    ///
+    /// 菜单只表达「界面要多大」，不表达「用哪条路径」：系统档位可用时优先用它，
+    /// 不可用时才建虚拟屏。
     private func screenSubmenu(for summary: DisplaySummary) -> NSMenu {
         let submenu = NSMenu()
         submenu.autoenablesItems = false
 
-        for state in [DisplayState.native, .hidpi] {
-            let item = NSMenuItem(title: state.label,
-                                  action: #selector(selectState(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = ScreenMenuTarget(identity: summary.identity, state: state)
-            item.state = summary.state == state ? .on : .off
-            submenu.addItem(item)
+        // 系统档位优先列出。没有系统档位时退回原来的两项式菜单，
+        // 保留虚拟屏路径 —— 那是没有原生能力的面板唯一的选择。
+        if let native = summary.native, native.isNativeAvailable, let nativeSize = native.nativeSize {
+            let nativeItem = NSMenuItem(title: "\(nativeSize.width) × \(nativeSize.height) · 原始分辨率",
+                                        action: #selector(selectState(_:)), keyEquivalent: "")
+            nativeItem.target = self
+            nativeItem.representedObject = ScreenMenuTarget(identity: summary.identity, state: .native)
+            nativeItem.state = !native.isHiDPIActive ? .on : .off
+            submenu.addItem(nativeItem)
+
+            for mode in native.modes {
+                let percent = mode.scalePercent(nativeWidth: nativeSize.width)
+                let isCurrent = native.isHiDPIActive
+                    && native.currentWidth == mode.width
+                    && native.currentHeight == mode.height
+                let item = NSMenuItem(title: "\(mode.width) × \(mode.height) · HiDPI 放大 \(percent)%",
+                                      action: #selector(selectNativeMode(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = ScreenMenuTarget(identity: summary.identity,
+                                                          nativeSize: (mode.width, mode.height))
+                item.state = isCurrent ? .on : .off
+                submenu.addItem(item)
+            }
+        } else {
+            for state in [DisplayState.native, .hidpi] {
+                let item = NSMenuItem(title: state.label,
+                                      action: #selector(selectState(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = ScreenMenuTarget(identity: summary.identity, state: state)
+                item.state = summary.state == state ? .on : .off
+                submenu.addItem(item)
+            }
         }
 
         submenu.addItem(.separator())
@@ -161,6 +205,55 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         return submenu
     }
 
+    /// 屏名 + 说明行的两行标题。
+    ///
+    /// 说明行用小一号的次要色，视觉上从属于屏名。菜单项高度由 AppKit 按标题高度
+    /// 计算，两行标题会把这一项撑成两行高，不需要自定义视图。
+    static func displayTitle(name: String, detail: String) -> NSAttributedString {
+        let title = NSMutableAttributedString(
+            string: name,
+            attributes: [.font: NSFont.menuFont(ofSize: 0),
+                         .foregroundColor: NSColor.labelColor]
+        )
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = -1
+        title.append(NSAttributedString(
+            string: "\n" + detail,
+            attributes: [
+                .font: NSFont.menuFont(ofSize: NSFont.smallSystemFontSize),
+                .foregroundColor: NSColor.secondaryLabelColor,
+                .paragraphStyle: paragraph,
+            ]
+        ))
+        return title
+    }
+
+    /// 这一屏当前由哪条路径提供画面。
+    ///
+    /// 只读说明，不参与操作。系统 HiDPI 与虚拟屏都要写清楚，因为两者退出 App 后的
+    /// 结果相反：前者留在系统的显示设置里，后者立即消失。
+    ///
+    /// 用词约定：「原始」只指显示器自己的像素分辨率，「系统 HiDPI」与「虚拟屏」只指
+    /// 提供 HiDPI 的路径。两者不共用「原生」一词，避免「原生 2K」与「原生 HiDPI」混淆。
+    private func pathDescription(for summary: DisplaySummary) -> String {
+        if let native = summary.native, native.isHiDPIActive {
+            let hz = native.currentRefreshRate > 0 ? " · \(native.currentRefreshRate) Hz" : ""
+            return "系统 HiDPI · \(native.currentWidth) × \(native.currentHeight)\(hz)（App 退出后仍生效）"
+        }
+        if summary.state == .hidpi {
+            let hz = summary.refreshRate > 0 ? String(format: " · %.0f Hz", summary.refreshRate) : ""
+            return "虚拟屏 · 1920 × 1080\(hz)（App 退出即恢复）"
+        }
+        if summary.native == nil {
+            // 正在镜像时读不到自己的模式表
+            return "正在镜像虚拟屏，系统档位暂不可读"
+        }
+        if let nativeSize = summary.native?.nativeSize {
+            return "原始 \(nativeSize.width) × \(nativeSize.height)"
+        }
+        return "原始分辨率"
+    }
+
     // MARK: - 状态刷新
 
     /// 目录扫描只在菜单打开时做，避免每次状态刷新都读磁盘。
@@ -181,28 +274,55 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
     private func refresh(_ summaries: [DisplaySummary]) {
         let running = summaries.filter { $0.state == .hidpi }
 
-        updateStatusRow(running)
+        updateStatusRow(summaries)
 
         // 状态栏图标只要任一块屏 HiDPI 生效就带小圆点
         statusItem.button?.image = Self.statusImage(active: !running.isEmpty)
-        statusItem.button?.toolTip = running.isEmpty
-            ? "HiDPI 2K — 未启用"
-            : "HiDPI 2K — \(running.count) 块屏运行中：" + running.map(\.name).joined(separator: " / ")
+        statusItem.button?.toolTip = "HiDPI 2K — " + StatusRowText.tooltip(screens: statusScreens(summaries))
 
         clearRecoveredFailures(summaries)
     }
 
-    /// 状态行汇总：块数 + 每块的实测档位
-    private func updateStatusRow(_ running: [DisplaySummary]) {
-        guard !running.isEmpty else {
-            statusRow.title = "虚拟屏幕：未启用"
-            return
+    /// 把菜单摘要映射成文案需要的路径与尺寸。
+    ///
+    /// 「系统 HiDPI」优先：一块屏若跑着系统档位，它就是系统设置，
+    /// 即使偏好里还留着虚拟屏的记录也以屏幕实况为准。
+    private func statusScreens(_ summaries: [DisplaySummary]) -> [StatusRowText.Screen] {
+        summaries.map { summary in
+            if let native = summary.native, native.isHiDPIActive {
+                return StatusRowText.Screen(
+                    name: summary.name,
+                    path: .systemHiDPI,
+                    width: native.currentWidth,
+                    height: native.currentHeight,
+                    hz: Double(native.currentRefreshRate)
+                )
+            }
+            if summary.state == .hidpi {
+                let hz = summary.refreshRate > 0 ? summary.refreshRate : summary.preferredRefreshRate
+                let mode = CGDisplayCopyDisplayMode(summary.displayID)
+                return StatusRowText.Screen(
+                    name: summary.name,
+                    path: .virtualDisplay,
+                    width: mode?.width ?? 1920,
+                    height: mode?.height ?? 1080,
+                    hz: hz
+                )
+            }
+            // 原始分辨率：逻辑尺寸就是面板尺寸，刷新率取当前面板值
+            let mode = CGDisplayCopyDisplayMode(summary.displayID)
+            return StatusRowText.Screen(
+                name: summary.name,
+                path: .original,
+                width: mode?.width ?? 0,
+                height: mode?.height ?? 0,
+                hz: mode?.refreshRate ?? 0
+            )
         }
-        let rates = running
-            .map { $0.refreshRate > 0 ? $0.refreshRate : $0.preferredRefreshRate }
-            .map { String(format: "%.0fHz", $0) }
-            .joined(separator: " / ")
-        statusRow.title = "虚拟屏幕：运行中 · \(running.count) 块屏 · \(rates)"
+    }
+
+    private func updateStatusRow(_ summaries: [DisplaySummary]) {
+        statusRow.title = StatusRowText.summaryLine(screens: statusScreens(summaries))
     }
 
     /// 用户把某块屏切回原生后，这块屏以后再有故障可以重新弹提示。
@@ -218,6 +338,13 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         guard let target = sender.representedObject as? ScreenMenuTarget,
               let state = target.state else { return }
         controller.apply(state, to: target.identity)
+        refresh()
+    }
+
+    @objc private func selectNativeMode(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? ScreenMenuTarget,
+              let size = target.nativeSize else { return }
+        controller.applyNativeMode(width: size.width, height: size.height, to: target.identity)
         refresh()
     }
 

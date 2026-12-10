@@ -45,6 +45,7 @@ swiftc -O -swift-version 5 \
        Sources/ColorSyncHygiene.swift \
        Sources/RefreshRates.swift \
        Sources/NativeHiDPI.swift \
+       Sources/StatusRowText.swift \
        "$OBJ_DIR/VirtualDisplayBridge.o" \
        -framework AppKit \
        -framework CoreGraphics \
