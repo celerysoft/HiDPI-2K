@@ -7,6 +7,11 @@ if CommandLine.arguments.contains("--check") {
     exit(Probe.checkAndExit())
 }
 
+// --native：打印菜单拿到的原生档位数据。只读，供核对与排查。
+if CommandLine.arguments.contains("--native") {
+    exit(NativeHiDPI.reportAndExit())
+}
+
 let application = NSApplication.shared
 let delegate = AppDelegate()
 application.delegate = delegate

@@ -29,6 +29,9 @@ struct DisplaySummary {
     let preferredRefreshRate: Double
     /// 这块面板在原生分辨率下能跑的最高刷新率。菜单只列出不超过它的档位。
     let maxRefreshRate: Double
+    /// 系统原生 HiDPI 能力。屏幕正在镜像时为空 —— 那一刻的模式表属于镜像主屏，
+    /// 拿它判断这块面板能不能原生 HiDPI 会得出错误结论。
+    let native: NativeHiDPI.Capability?
 }
 
 protocol VirtualDisplayControllerDelegate: AnyObject {
@@ -133,17 +136,37 @@ final class VirtualDisplayController: DisplayUnitHost {
     var displaySummaries: [DisplaySummary] {
         physicalDisplays().map { target in
             let unit = units[target.identity]
+            // 原生 HiDPI 档位没有单元，不能只看单元状态：系统原生切过去之后
+            // units 里没有这块屏的记录，状态会误判成原生。
+            let native = nativeCapability(of: target.displayID)
+            let state: DisplayState
+            if let unit, unit.state == .hidpi {
+                state = .hidpi
+            } else if native?.isHiDPIActive == true {
+                state = .hidpi
+            } else {
+                state = .native
+            }
             return DisplaySummary(
                 identity: target.identity,
                 displayID: target.displayID,
                 name: target.name,
-                state: unit?.state ?? .native,
-                refreshRate: unit?.refreshRate ?? 0,
+                state: state,
+                refreshRate: unit?.refreshRate
+                    ?? (native?.isHiDPIActive == true ? Double(native?.currentRefreshRate ?? 0) : 0),
                 preferredRefreshRate: unit?.preferredRefreshRate
                     ?? resolvedRefreshRate(for: target.displayID, identity: target.identity),
-                maxRefreshRate: maxRefreshRate(for: target.displayID, identity: target.identity)
+                maxRefreshRate: maxRefreshRate(for: target.displayID, identity: target.identity),
+                native: native
             )
         }
+    }
+
+    /// 这块屏的原生 HiDPI 能力。正在镜像时模式表属于镜像主屏，返回 nil。
+    private func nativeCapability(of displayID: CGDirectDisplayID) -> NativeHiDPI.Capability? {
+        guard displayID != kCGNullDirectDisplay,
+              CGDisplayMirrorsDisplay(displayID) == kCGNullDirectDisplay else { return nil }
+        return NativeHiDPI.capability(of: displayID)
     }
 
     deinit {
@@ -242,14 +265,16 @@ final class VirtualDisplayController: DisplayUnitHost {
             return
         }
 
-        for target in physicalDisplays() where currentState(of: target.identity) != newState {
+        for target in physicalDisplays() where currentState(of: target) != newState {
             apply(newState, to: target)
         }
         notifyUpdate()
     }
 
-    private func currentState(of identity: String) -> DisplayState {
-        units[identity]?.state ?? .native
+    private func currentState(of target: PhysicalDisplay) -> DisplayState {
+        if let unit = units[target.identity], unit.state == .hidpi { return .hidpi }
+        if nativeCapability(of: target.displayID)?.isHiDPIActive == true { return .hidpi }
+        return .native
     }
 
     /// 单块屏的实际切换。已处于目标状态时不重建 ——
@@ -259,6 +284,16 @@ final class VirtualDisplayController: DisplayUnitHost {
                        silentIfFailed: Bool = false) {
         switch newState {
         case .native:
+            // 原生 HiDPI 档位没有单元：这种情况要把面板切回原生分辨率，
+            // 只清偏好是不够的，屏幕会停在 1920 × 1080 的 HiDPI 上。
+            if units[target.identity] == nil,
+               nativeCapability(of: target.displayID)?.isHiDPIActive == true {
+                restoreNativeResolution(of: target, silentIfFailed: silentIfFailed)
+                Preferences.setEnabled(false, for: target.identity)
+                notifyUpdate()
+                return
+            }
+
             guard let unit = units[target.identity] else {
                 Preferences.setEnabled(false, for: target.identity)
                 notifyUpdate()
@@ -266,17 +301,25 @@ final class VirtualDisplayController: DisplayUnitHost {
             }
             unit.rebind(displayID: target.displayID)
             guard unit.state != .native else {
+                Preferences.setEnabled(false, for: target.identity)
                 notifyUpdate()
                 return
             }
             unit.apply(.native)
             syncObservation()
+            Preferences.setEnabled(false, for: target.identity)
             notifyUpdate()
             // 虚拟屏释放后物理屏会自己回到桌面上，但落点由 WindowServer 决定。
             // 等它回来再把主屏与左右顺序摆正。
             scheduleArrange(delay: 1.5)
 
         case .hidpi:
+            // 原生档位优先：不建屏、不镜像，也就没有虚拟屏带来的那一串约束。
+            if applyPreferredNativeHiDPI(to: target, silentIfFailed: silentIfFailed) {
+                notifyUpdate()
+                return
+            }
+
             // 建屏之前桌面还是原生的：只有这一刻能读出用户真正的主屏是谁。
             captureNativeLayoutIfNeeded()
             let unit = unit(for: target)
@@ -287,6 +330,119 @@ final class VirtualDisplayController: DisplayUnitHost {
             unit.apply(.hidpi, silentIfFailed: silentIfFailed)
             notifyUpdate()
         }
+    }
+
+    // MARK: - 原生 HiDPI
+
+    /// 默认目标逻辑尺寸。与虚拟屏方案一致，1440p 面板看起来像 1920 × 1080。
+    private static let preferredNativeWidth = 1920
+    private static let preferredNativeHeight = 1080
+
+    /// 尝试用系统原生档位达成 HiDPI。返回 true 表示目标已达成，不需要建虚拟屏。
+    ///
+    /// 虚拟屏正在跑时不能直接切原生模式：物理屏此刻是镜像从属，改它自己的模式会被拒绝
+    /// 或落到镜像主屏上。顺序是先释放虚拟屏，等它回到桌面，再切原生档位。
+    private func applyPreferredNativeHiDPI(to target: PhysicalDisplay,
+                                           silentIfFailed: Bool) -> Bool {
+        guard let capability = nativeCapability(of: target.displayID),
+              capability.isNativeAvailable else { return false }
+
+        if capability.currentIsHiDPI,
+           capability.currentWidth == Self.preferredNativeWidth,
+           capability.currentHeight == Self.preferredNativeHeight {
+            // 已经在目标档位上，重复点击不得重建任何东西。
+            if let unit = units[target.identity], unit.state == .hidpi {
+                unit.apply(.native)
+                syncObservation()
+            }
+            Preferences.setEnabled(true, for: target.identity)
+            return true
+        }
+
+        Preferences.setEnabled(true, for: target.identity)
+
+        if let unit = units[target.identity], unit.state == .hidpi || unit.bridge.isActive {
+            unit.rebind(displayID: target.displayID)
+            unit.apply(.native)
+            syncObservation()
+            // 释放是异步的：等虚拟屏消失、物理屏回到桌面再切原生模式。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self else { return }
+                self.switchToNative(preferredOn: target, silentIfFailed: silentIfFailed)
+            }
+            return true
+        }
+
+        return switchToNative(preferredOn: target, silentIfFailed: silentIfFailed)
+    }
+
+    /// 把面板切到默认的原生 HiDPI 档位，切不动就退回虚拟屏。
+    @discardableResult
+    private func switchToNative(preferredOn target: PhysicalDisplay,
+                                silentIfFailed: Bool) -> Bool {
+        // 释放虚拟屏之后 displayID 可能变，以最新的在线值为准。
+        let displayID = physicalDisplay(for: target.identity)?.displayID ?? target.displayID
+        guard displayID != kCGNullDirectDisplay else { return false }
+
+        let swapped = NativeHiDPI.apply(width: Self.preferredNativeWidth,
+                                       height: Self.preferredNativeHeight,
+                                       to: displayID)
+        if swapped {
+            Log.info("HiDPI 2K: %@ 使用系统 HiDPI %d × %d",
+                     target.name, Self.preferredNativeWidth, Self.preferredNativeHeight)
+            notifyUpdate()
+            return true
+        }
+
+        if !silentIfFailed { Log.info("HiDPI 2K: %@ 的系统 HiDPI 档位切换失败，退回虚拟屏", target.name) }
+        return false
+    }
+
+    /// 把面板切回原生分辨率（1:1 像素映射），并释放可能存在的虚拟屏。
+    private func restoreNativeResolution(of target: PhysicalDisplay, silentIfFailed: Bool) {
+        guard let capability = nativeCapability(of: target.displayID),
+              let nativeSize = capability.nativeSize else { return }
+        let applied = NativeHiDPI.applyLogical(width: nativeSize.width, height: nativeSize.height,
+                                               hiDPI: false, to: target.displayID)
+        if applied {
+            Log.info("HiDPI 2K: %@ 切回原始分辨率 %d × %d", target.name, nativeSize.width, nativeSize.height)
+        } else if !silentIfFailed {
+            Log.info("HiDPI 2K: %@ 切回原始分辨率失败", target.name)
+        }
+    }
+
+    /// 菜单选中某个原生档位（可以是 1344 × 756 之类非默认尺寸）。
+    func applyNativeMode(width: Int, height: Int, to identity: String) {
+        guard !gate.isSuspended else {
+            // 睡眠与锁屏期间改显示配置不生效，与虚拟屏路径一致：先记意愿，不硬来。
+            Preferences.setEnabled(true, for: identity)
+            notifyUpdate()
+            return
+        }
+        guard let target = physicalDisplay(for: identity) else {
+            notifyUpdate()
+            return
+        }
+
+        // 这块屏若在跑虚拟屏，先释放，再切原生档位。
+        if let unit = units[identity], unit.state == .hidpi || unit.bridge.isActive {
+            unit.rebind(displayID: target.displayID)
+            unit.apply(.native)
+            syncObservation()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self,
+                      let current = self.physicalDisplay(for: identity) else { return }
+                NativeHiDPI.apply(width: width, height: height, to: current.displayID)
+                self.notifyUpdate()
+            }
+            Preferences.setEnabled(true, for: identity)
+            notifyUpdate()
+            return
+        }
+
+        NativeHiDPI.apply(width: width, height: height, to: target.displayID)
+        Preferences.setEnabled(true, for: identity)
+        notifyUpdate()
     }
 
     // MARK: - 桌面排列
