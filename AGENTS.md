@@ -158,7 +158,8 @@ BREAKING CHANGE: 升级后首次启动会重新分配一次显示器 UUID，
 │       └── AppIcon.icns
 ├── src/hidpi4k.m                    # CLI 版守护进程，已废弃，仅留档
 ├── tools/
-│   └── colorsync-registry-purge.sh   # 开发期清理 ColorSync 设备注册表缓存
+│   ├── colorsync-registry-purge.sh   # 开发期清理 ColorSync 设备注册表缓存
+│   └── native-hidpi-probe.swift      # 只读探测原生 HiDPI 档位（不建屏、不写文件）
 ├── install.sh / uninstall.sh        # CLI 版安装卸载脚本，install.sh 已废弃
 └── README.md
 ```
@@ -179,6 +180,8 @@ GPU 硬件镜像与下采样
 
 虚拟屏是进程内对象：进程存在时 HiDPI 生效，进程退出后显示器立即回到原生分辨率。方案不含驱动，不修改系统文件，不关闭 SIP。
 
+上述路径是当前实现。2026-12-10 实测发现部分面板原生就能提供分数 HiDPI 档位，代价更低的路径见「候选方案：系统原生 HiDPI 模式」。
+
 代码按「每屏一套控制器」分层：
 
 - `DisplayUnit` 管一块物理屏：它自己的 `VirtualDisplayBridge`、镜像关系、`state`、`lastError`、修复预算（`brokeStreak`、`consecutiveRebuilds`、`softMirrorRetries`）。单元不注册任何回调，也不感知电源状态。
@@ -193,6 +196,83 @@ GPU 硬件镜像与下采样
 相关调研记录在 `local/` 下（不纳入版本管理）。
 
 状态判断必须通过子进程完成，原因见「探活必须使用子进程」。
+
+## 候选方案：系统原生 HiDPI 模式
+
+2026-12-10 实测：部分面板本身就能提供分数 HiDPI 档位，既不需要虚拟屏，也不需要覆盖文件。虚拟屏因此不是唯一路径，也不是代价最低的路径。
+
+### 公开 API 看不到这些模式
+
+同一时刻对 U2515H 查询，`CGDisplayCopyAllDisplayModes` 返回 36 个模式，其中 HiDPI 为 0；SkyLight 的 `CGSGetNumberOfDisplayModes` 报 79 个模式，其中 24 个是安全 HiDPI，含 4 个分数档。早期判定「系统不提供 1080p HiDPI」，与只查公开 API 有关。
+
+### 读取与切换
+
+`SkyLight.framework` 用 `dlopen` 加载，取四个符号：`CGSGetCurrentDisplayMode`、`CGSGetNumberOfDisplayModes`、`CGSGetDisplayModeDescriptionOfLength`、`CGSConfigureDisplayMode`。每条模式由 `CGSGetDisplayModeDescriptionOfLength` 填入 0xD4 字节缓冲区，偏移为实测布局：
+
+| 字段 | 偏移 | 类型 |
+|---|---|---|
+| modeNumber | 0x00 | Int32 |
+| flags | 0x04 | UInt32 |
+| width | 0x08 | UInt32 |
+| height | 0x0C | UInt32 |
+| depth | 0x10 | UInt32 |
+| refreshRate | 0x24 | UInt32 |
+| ioFlags | 0xC0 | UInt32 |
+| pixelsWide | 0xC8 | UInt32 |
+| pixelsHigh | 0xCC | UInt32 |
+| scale | 0xD0 | Float32 |
+
+判据：
+
+- 安全模式：`(ioFlags & 0x02) != 0 && (flags & 0x01) != 0`。
+- HiDPI：`pixelsWide > width`。
+- 原生面板候选：`ioFlags & 0x02000000` 非零且非 HiDPI。
+- 分数 HiDPI：与原生尺寸同宽高比（差值小于 0.04），且 `width * 2 > nativeWidth + 8`、`width < nativeWidth - 8`。
+
+切换用 `CGBeginDisplayConfiguration` → `CGSConfigureDisplayMode(config, displayID, modeNumber)` → `CGCompleteDisplayConfiguration`。
+
+### 实测结果
+
+环境为 Mac mini（Apple M6）、macOS 27.2.1（26B131），App 已停止、`/Library/Displays` 不存在：
+
+| 面板 | 原生尺寸 | 安全 HiDPI | 分数档 | 已声明的最大帧缓冲 |
+|---|---|---|---|---|
+| DELL U2515H（`0x10ac`/`0xd072`） | 2560 × 1440 | 24 | 1344 × 756、1600 × 900、1920 × 1080、2048 × 1152，均 60 Hz | 5120 × 2880 |
+| DELL S2721DGF（`0x10ac`/`0x41db`） | 2560 × 1440 | 47 | 同四档，144、120、60 Hz | 5120 × 2880 |
+
+切到 `1920 × 1080` 后，`CGDisplayCopyDisplayMode` 报 `width=1920 height=1080 pixel=3840×2160`，`system_profiler` 报 `Resolution: 3840 × 2160` 与 `UI Looks like: 1920 × 1080 @ 60.00Hz`。没有虚拟屏、没有镜像、没有覆盖文件。`2048 × 1152`（帧缓冲 4096 × 2304）与 `2560 × 1440`（帧缓冲 5120 × 2880，75 Hz）同样可切换。
+
+重启后、App 未运行时复测，模式数与分数档位完全一致（S2721DGF 144 个模式、U2515H 79 个模式，各 4 个分数档），确认这些档位不是历史运行虚拟屏留下的状态。同一轮复测中 `displayID` 被重新分配（两块面板的 ID 互换），与「显示器身份必须稳定」一节中「不能用 `CGDirectDisplayID` 作键」一致。
+
+### 与虚拟屏方案的差异
+
+- 原生档位是系统设置，App 退出后仍保持；虚拟屏是进程内对象，退出即回到原生。选择哪一种改变的是产品语义，不是实现细节。
+- 原生模式少一跳下采样，渲染结果直接由 GPU 缩放到面板。GPU 占用与功耗的差异未量化。
+- 原生模式下不存在镜像关系，「桌面重排」「主屏被抢」「双屏镜像下的 ColorSync 写盘循环」「`kill -9` 孤儿虚拟屏」「UUID 与 ICC 累积」这些约束都不适用。
+- 可用档位由面板能力决定，不能像虚拟屏一样自定义任意逻辑尺寸。U2515H 的原生分数档最小逻辑尺寸是 `1344 × 756`，虚拟屏可以给出更小的逻辑尺寸换取更大的界面。
+
+### 触发条件与探测工具
+
+只有当全量模式表里没有可用的分数 HiDPI 时才需要虚拟屏。`tools/native-hidpi-probe.swift` 按这条判据输出结论：
+
+```bash
+swift tools/native-hidpi-probe.swift        # 摘要与判定
+swift tools/native-hidpi-probe.swift --all  # 追加全部安全模式明细
+```
+
+该工具只读：不创建虚拟屏、不切换模式、不写文件。物理屏被镜像占用时读到的模式表属于虚拟屏，此时判定为「无法判定」，需退出 App 后重跑。
+
+### 未验证项
+
+以下各项在改代码前需要先确认，不能当作结论使用。
+
+1. 单机单版本：只在 macOS 27.2.1 上验证，`LSMinimumSystemVersion` 声明的 macOS 13 至 16 未测。
+2. `0xD4` 布局是实测结果，系统升级可能变化。解析必须校验，反常时丢弃整轮结果，不能按坏数据判定状态。
+3. 原生模式与镜像模式的画质、GPU 占用与功耗未量化。
+4. 原生模式下的唤醒、显示器休眠、拔插恢复行为未测。
+5. 原生模式下刷新率档位的取舍未定。U2515H 的 `1920 × 1080` HiDPI 只有 60 Hz，S2721DGF 同一逻辑尺寸有 144、120、60 三档。
+
+已排除项：原生分数档位与本机长期运行虚拟屏无关。重启后、App 未运行时复测，两块面板的模式数与分数档位与重启前完全一致（S2721DGF 144 个模式、U2515H 79 个模式，各 4 个分数档）。另一条独立依据是 WindowServer 按 `(vendorID, productID, serialNum)` 缓存能力集，本仓库虚拟屏身份为 `0x0610` / `0x777001`，与两块面板的 `0x10ac` 系列不同键。
 
 ## 关键约束
 
@@ -377,22 +457,47 @@ ad-hoc 签名变化后登录项失效，但 `SMAppService.mainApp.status` 仍返
 
 获取显示器状态需要 `NSApplication`，因此 `main.swift` 中 `--check` 分支必须在 AppKit 初始化之前执行 `exit`。
 
+## 实测结论：显示器覆盖文件
+
+2026-12-10 更正本节早前的结论。早前记录「`scale-resolutions` 的语义已退化为添加普通 1:1 分辨率，不再产生 2 倍帧缓冲」，该结论来自编码方式用错，不成立。
+
+### 编码
+
+`/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-<hex>/DisplayProductID-<hex>` 仍然被系统读取。`scale-resolutions` 的每个条目是 8 字节：两个大端 32 位整数，依次为帧缓冲的宽与高，即「看起来像」尺寸的 2 倍。
+
+实测写入 `1792 × 1008` 与 `2304 × 1296`（编码为 `3584 × 2016`、`4608 × 2592`），模式数由 79 增至 81，两个档位都可切换。切到 `1792 × 1008` 后系统报 `Resolution: 3584 × 2016`、`UI Looks like: 1792 × 1008 @ 60.00Hz`。
+
+### 激活
+
+写入后系统不会立即重读。`IOServiceRequestProbe` 对 `IOMobileFramebufferShim` 返回 `0xe00002c7`（`kIOReturnUnsupported`），模式表不动。必须用 `SLSConfigureDisplayEnabled` 把该屏关掉再打开才能读到新档位，关闭前需确认仍有其他屏在线。
+
+### 早前记录的观察表
+
+下表来自编码有误的那次测试：把「看起来像」尺寸直接写进条目，实际声明的档位与预期不同，因此每行都不构成「该键失效」的证据。
+
+| 写入内容 | 按 2 倍语义实际声明的档位 | 当时观察 |
+|---|---|---|
+| `scale-resolutions` 放 3840 × 2160 / 3200 × 1800 | 1920 × 1080、1600 × 900 | 忽略，模式数量不变 |
+| 增加 `dmdg` 键 | 无 | 模式数量加 3，全部为普通分辨率 |
+| 改为 2200 × 1238 | 1100 × 619 | 出现，但 `pixelWidth == width`，非 HiDPI |
+| 增加 `scale-resolutions-4k`（系统中的新键） | 无 | 忽略 |
+| 再增加 `HiDPI` = true | 无 | 忽略 |
+| 放入面板支持的 1280 × 720 / 960 × 540 | 640 × 360、480 × 270 | 出现，仍为 `pixelWidth == width` |
+
+第一行的「模式数量不变」可以解释：U2515H 原生已有 `1920 × 1080` HiDPI，档位已经存在，不是被忽略。第三行的观察与 2 倍语义不一致（按该语义声明的是 `1100 × 619`，高度为奇数），未复现，标记待确认。
+
+### 不采用的理由
+
+- 需要管理员权限写 `/Library`，与「不修改系统文件」的承诺冲突。
+- 按显示器型号生效，不是按某一块屏：同型号的多台会一起变化。
+- 写入后长期存在，卸载时要负责还原别人的文件。
+- 在本机两块面板上，它能提供的能力已被原生档位覆盖，没有独占场景。
+
+唯一可能独占的场景是面板被系统裁到只剩 2 倍一档（例如 1440p 只给 `1280 × 720`）。该场景未在本机验证。
+
 ## 实测结论：不可行方案
 
 以下方案均已在 macOS 27 上验证，不需要重复尝试。
-
-**EDID override（RDM 与 SwitchResX 早期教程）。** `/Library/Displays/Contents/Resources/Overrides` 仍然存在，系统仍会读取，写入的自定义分辨率确实出现在模式列表中。但 `scale-resolutions` 的语义已退化为「添加普通 1:1 分辨率」，不再产生 2 倍帧缓冲。
-
-| 写入内容 | 结果 |
-|---|---|
-| `scale-resolutions` 放 3840 × 2160 / 3200 × 1800 | 忽略，模式数量不变 |
-| 增加 `dmdg` 键 | 模式数量加 3，全部为普通分辨率 |
-| 改为 2200 × 1238 | 出现，但 `pixelWidth == width`，非 HiDPI |
-| 增加 `scale-resolutions-4k`（系统中的新键） | 忽略 |
-| 再增加 `HiDPI` = true | 忽略 |
-| 放入面板支持的 1280 × 720 / 960 × 540 | 出现，仍为 `pixelWidth == width` |
-
-结论：macOS 判断 HiDPI 的条件固定，帧缓冲必须是逻辑分辨率的 2 倍。1440p 面板物理上只能输出 2560 × 1440，该方案在当前系统上不可行。
 
 **修改系统文件**（写入 `/System/Library/Displays/.../Overrides`）需要关闭 SIP 与 authenticated-root，Apple Silicon 还需进入 DFU。代价大于收益，不采用。
 
@@ -441,5 +546,5 @@ defaults read local.hidpi2k                                 # 盐值、槽位、
 1. 镜像模式：每块物理屏镜像到自己的虚拟屏，屏与屏之间仍可扩展桌面；但一块物理屏不能同时作为虚拟屏的镜像目标与独立桌面使用。
 2. 切换刷新率需要重建模式表，会出现一次短暂黑屏闪烁。档位按屏独立保存，默认跟随各面板当前刷新率。
 3. HDR、夜览、True Tone 在镜像关系下受虚拟屏能力集限制，表现可能与原生模式不同。
-4. 帧缓冲上限为 3840 × 2160，超出时系统会静默降级。1440p 逻辑分辨率搭配 2 倍渲染需要 5120 × 2880 帧缓冲，超出上限。
+4. 帧缓冲上限来自本实现而非系统：`VirtualDisplayBridge` 拒绝超过 3840 × 2160 的帧缓冲。实测 U2515H 在原生模式下可运行 5120 × 2880 帧缓冲（`2560 × 1440` 逻辑，75 Hz）与 4096 × 2304 帧缓冲（`2048 × 1152` 逻辑）。该上限是否放宽取决于是否采用「候选方案：系统原生 HiDPI 模式」。
 5. `CGVirtualDisplay` 为私有接口，系统升级可能变更。

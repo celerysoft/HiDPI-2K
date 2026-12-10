@@ -131,9 +131,9 @@
     <td>镜像模式下无法扩展桌面；刷新率跟随虚拟屏声明的档位</td>
   </tr>
   <tr>
-    <td>EDID override<br><span class="muted">RDM / SwitchResX 早期教程</span></td>
-    <td>修改显示器能力表，使物理屏声明 4K 模式</td>
-    <td><strong>macOS 27 已失效</strong>：<code>scale-resolutions</code> 现在只添加普通分辨率，不再生成 HiDPI 帧缓冲</td>
+    <td>显示器覆盖文件<br><span class="muted">RDM / SwitchResX 教程</span></td>
+    <td>在该显示器型号的能力表里添加 HiDPI 档位</td>
+    <td>可用，但需要管理员密码写入 <code>/Library</code>，且按型号生效；本 App 不采用</td>
   </tr>
   <tr>
     <td>修改系统文件</td>
@@ -143,10 +143,11 @@
 </table>
 
 <div class="warn">
-  <strong>EDID override 的实测结论：</strong>
-  <code>/Library/Displays/Contents/Resources/Overrides</code> 在 macOS 27 上仍然存在，系统仍然读取，
-  写入的自定义分辨率确实会出现在模式列表中，但 <code>scale-resolutions</code> 的语义已退化为「添加普通 1:1 分辨率」，
-  不再产生 2 倍帧缓冲。该方案在当前系统上无法获得 HiDPI。
+  <strong>显示器覆盖文件的实测结论：</strong>
+  <code>/Library/Displays/Contents/Resources/Overrides</code> 在 macOS 27 上仍然被读取，
+  <code>scale-resolutions</code> 也确实能添加 HiDPI 档位。每个条目是 8 字节，两个大端 32 位整数依次为帧缓冲的宽与高，
+  取值是「看起来像」尺寸的 2 倍。写入后需要让显示器重新读取文件，才能在新档位里切换。
+  早前版本在本页记录「该方案已失效」，那是编码方式用错导致的判断，已更正。
 </div>
 
 <h2>使用说明</h2>
@@ -212,7 +213,7 @@
   <li><strong>镜像模式</strong>：每块物理屏镜像到自己的虚拟屏，屏与屏之间仍可扩展桌面；但一块物理屏不能同时作为虚拟屏的镜像目标与独立桌面使用。</li>
   <li><strong>刷新率</strong>：选项按面板上限裁剪，只列出不超过原生分辨率最高档位的值，按屏独立保存；镜像关系下物理屏与虚拟屏同步到同一档位。</li>
   <li><strong>HDR、夜览、True Tone</strong>：在镜像关系下受虚拟屏能力集限制，表现可能与原生模式不同。</li>
-  <li><strong>帧缓冲上限 3840 × 2160</strong>：超出时系统会静默降级。1440p 逻辑分辨率搭配 2 倍渲染需要 5120 × 2880 帧缓冲，超出上限。</li>
+  <li><strong>帧缓冲上限 3840 × 2160</strong>：该上限由本 App 的虚拟屏设置写入，不是系统限制，因此 1440p 面板目前只提供 1920 × 1080 一档 HiDPI。同一台机器上，显示器原生模式可以运行 4096 × 2304 与 5120 × 2880 帧缓冲；系统是否同样接受超限的虚拟屏帧缓冲，尚未验证。</li>
   <li><strong>系统升级风险</strong>：<code>CGVirtualDisplay</code> 是私有接口，后续 macOS 版本可能变更。菜单提示「无法启用 HiDPI」即表示接口发生变化，需要重新适配。</li>
 </ul>
 
