@@ -63,8 +63,8 @@ enum StatusRowText {
     /// 三种路径同一种句式：`<路径> · <逻辑尺寸> · <刷新率>`，
     /// 方便竖着扫读时直接比对哪块屏走的是哪条路。
     ///
-    /// 这一句必须出现在用户看得见的地方：系统 HiDPI 与虚拟屏退出 App 后的结果相反，
-    /// 少了它，用户会以为「关了 App 就回到原始分辨率」，而系统 HiDPI 下并非如此。
+    /// 不再追加「退出后仍生效」「退出即恢复」：本 App 没有退出菜单项，用户关不掉它，
+    /// 这类后缀读起来是噪音。两条路径退出后的差别写在 README 与说明窗口里。
     static func screenLine(_ screen: Screen) -> String {
         let size = screen.width > 0 && screen.height > 0
             ? "\(screen.width) × \(screen.height)"
@@ -75,9 +75,9 @@ enum StatusRowText {
         case .original:
             return "原始 \(size)\(hz)"
         case .systemHiDPI:
-            return "系统 HiDPI · \(size)\(hz) · 退出后仍生效"
+            return "系统 HiDPI · \(size)\(hz)"
         case .virtualDisplay:
-            return "虚拟屏 · \(size)\(hz) · 退出即恢复"
+            return "虚拟屏 · \(size)\(hz)"
         }
     }
 
