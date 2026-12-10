@@ -2,9 +2,10 @@ import Foundation
 
 /// 菜单里的状态文案。
 ///
-/// 分成两层：第一行只做总概述（几块屏、几块在跑 HiDPI），每块屏的名字下面
-/// 各挂一行说明（走哪条路径、逻辑尺寸、刷新率）。第一行不再堆路径与尺寸，
-/// 因为一行里混三类信息读不明白；细节放在它所属的那块屏旁边，指代才清晰。
+/// 只有一层：每块屏的名字下面各挂一行说明（走哪条路径、逻辑尺寸、刷新率）。
+/// 早前菜单顶部还有一行总概述，屏名下面已经写清了同样的信息，属于重复，
+/// 且「N 块屏 · HiDPI 已启用」读起来别扭，已移除。屏幕状态的汇总现在只出现在
+/// 状态栏图标的小圆点与悬浮提示里。
 ///
 /// 用词固定为三套，不共用「原生」一词：
 /// - 原始：显示器自己的像素分辨率
@@ -37,26 +38,7 @@ enum StatusRowText {
         }
     }
 
-    // MARK: - 第一行：总概述
-
-    /// 菜单第一行。
-    ///
-    /// 只说「几块屏里有几块在跑 HiDPI」。「未检测到显示器」必须与「全部原始分辨率」
-    /// 分开：前者是硬件没识别到，后者是 HiDPI 没开，处理方式完全不同。
-    static func summaryLine(screens: [Screen]) -> String {
-        guard !screens.isEmpty else { return "未检测到显示器" }
-
-        let hiDPI = screens.filter { $0.path != .original }.count
-        if hiDPI == 0 {
-            return "\(screens.count) 块屏 · HiDPI 未启用"
-        }
-        if hiDPI == screens.count {
-            return "\(screens.count) 块屏 · HiDPI 已启用"
-        }
-        return "\(screens.count) 块屏 · \(hiDPI) 块 HiDPI"
-    }
-
-    // MARK: - 第二层：每块屏的说明行
+    // MARK: - 每块屏的说明行
 
     /// 某块屏的说明行。
     ///

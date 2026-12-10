@@ -29,7 +29,6 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
     private let controller: VirtualDisplayController
     private let helpWindow = HelpWindowController()
 
-    private let statusRow = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     private let cleanupItem = NSMenuItem(title: "", action: #selector(runCleanup), keyEquivalent: "")
 
     /// 同一块屏的同一类错误只报一次，避免一次拓扑抖动连弹好几个 NSAlert。
@@ -72,13 +71,9 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         menu.removeAllItems()
         menu.autoenablesItems = false
 
-        statusRow.isEnabled = false
-        menu.addItem(statusRow)
-        menu.addItem(.separator())
-
-        let header = NSMenuItem(title: "显示器", action: nil, keyEquivalent: "")
-        header.isEnabled = false
-        menu.addItem(header)
+        // 菜单顶部不再放总概述行：屏名下面那行已经写清了每块屏的路径与尺寸，
+        // 再放一句「N 块屏 · HiDPI 已启用」只是重复，且「已启用」读起来别扭。
+        menu.addItem(Self.sectionHeader("显示器"))
 
         if summaries.isEmpty {
             let empty = NSMenuItem(title: "未检测到显示器", action: nil, keyEquivalent: "")
@@ -133,8 +128,9 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
 
     /// 单块屏的子菜单。
     ///
-    /// 结构：分辨率档位 → 刷新率。当前走哪条路径、用的是哪个尺寸、多少 Hz，
-    /// 都写在屏名下面那行说明里（见 `displayTitle(name:detail:)`），这里不再重复。
+    /// 结构：「分辨率」标题 + 各档分辨率 → 分割线 → 「刷新率」标题 + 各档刷新率。
+    /// 当前走哪条路径、用的是哪个尺寸、多少 Hz，都写在屏名下面那行说明里
+    /// （见 `displayTitle(name:detail:)`），这里不再重复。
     ///
     /// 菜单只表达「界面要多大」，不表达「用哪条路径」：系统档位可用时优先用它，
     /// 不可用时才建虚拟屏。
@@ -142,43 +138,52 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         let submenu = NSMenu()
         submenu.autoenablesItems = false
 
-        // 两段各自对齐：分辨率段让「·」上下成列，刷新率段让「H」上下成列。
-        // 两段之间不要求落在同一列 —— 它们是两类信息，各自对齐就够扫读了。
-        var rows: [MenuRow] = []
+        // 分辨率与刷新率是两类信息，各自带段落标题，中间用分割线隔开。
+        submenu.addItem(Self.sectionHeader("分辨率"))
+
+        var sizeRows: [MenuRow] = []
 
         // 系统档位优先列出。没有系统档位时退回原来的两项式菜单，
         // 保留虚拟屏路径 —— 那是没有原生能力的面板唯一的选择。
         if let native = summary.native, native.isNativeAvailable, let nativeSize = native.nativeSize {
-            rows.append(MenuRow(leading: "\(nativeSize.width) × \(nativeSize.height)",
-                                trailing: "· 原始分辨率",
-                                action: #selector(selectState(_:)),
-                                object: ScreenMenuTarget(identity: summary.identity, state: .native),
-                                isOn: !native.isHiDPIActive))
+            sizeRows.append(MenuRow(leading: "\(nativeSize.width) × \(nativeSize.height)",
+                                    trailing: "原始分辨率",
+                                    showsDivider: true,
+                                    action: #selector(selectState(_:)),
+                                    object: ScreenMenuTarget(identity: summary.identity, state: .native),
+                                    isOn: !native.isHiDPIActive))
 
             for mode in native.modes {
                 let percent = mode.scalePercent(nativeWidth: nativeSize.width)
                 let isCurrent = native.isHiDPIActive
                     && native.currentWidth == mode.width
                     && native.currentHeight == mode.height
-                rows.append(MenuRow(leading: "\(mode.width) × \(mode.height)",
-                                    trailing: "· HiDPI 放大 \(percent)%",
-                                    action: #selector(selectNativeMode(_:)),
-                                    object: ScreenMenuTarget(identity: summary.identity,
-                                                             nativeSize: (mode.width, mode.height)),
-                                    isOn: isCurrent))
+                sizeRows.append(MenuRow(leading: "\(mode.width) × \(mode.height)",
+                                        trailing: "HiDPI 放大 \(percent)%",
+                                        showsDivider: true,
+                                        action: #selector(selectNativeMode(_:)),
+                                        object: ScreenMenuTarget(identity: summary.identity,
+                                                                 nativeSize: (mode.width, mode.height)),
+                                        isOn: isCurrent))
             }
         } else {
-            // 两项式菜单只有一列文字，不需要对齐。
+            // 两项式菜单没有数值列可比，只排一列文字。
             for state in [DisplayState.native, .hidpi] {
-                rows.append(MenuRow(leading: state.label,
-                                    trailing: "",
-                                    action: #selector(selectState(_:)),
-                                    object: ScreenMenuTarget(identity: summary.identity, state: state),
-                                    isOn: summary.state == state))
+                sizeRows.append(MenuRow(leading: state.label,
+                                        trailing: "",
+                                        showsDivider: false,
+                                        action: #selector(selectState(_:)),
+                                        object: ScreenMenuTarget(identity: summary.identity, state: state),
+                                        isOn: summary.state == state))
             }
         }
 
+        for row in sizeRows {
+            submenu.addItem(makeItem(from: row, tabStops: Self.dividerStops(for: sizeRows)))
+        }
+
         submenu.addItem(.separator())
+        submenu.addItem(Self.sectionHeader("刷新率"))
 
         // 虚拟屏在跑时按实测刷新率打勾，否则按待生效的档位打勾
         let activeRate = summary.state == .hidpi && summary.refreshRate > 0
@@ -193,63 +198,105 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
         for hz in rates {
             rateRows.append(MenuRow(leading: String(format: "%.0f", hz),
                                     trailing: "Hz",
+                                    showsDivider: false,
                                     action: #selector(selectRefreshRate(_:)),
                                     object: ScreenMenuTarget(identity: summary.identity, hz: hz),
                                     isOn: abs(hz - activeRate) < 0.5))
         }
-        // 每段用自己的制表位，互不影响。
-        let sizeTab = Self.tabStop(for: rows)
-        let rateTab = Self.tabStop(for: rateRows)
-        for row in rows {
-            submenu.addItem(makeItem(from: row, tabLocation: sizeTab))
-        }
-        for row in rateRows {
-            submenu.addItem(makeItem(from: row, tabLocation: rateTab))
-        }
 
-        if rates.isEmpty {
+        if rateRows.isEmpty {
             let none = NSMenuItem(title: "没有可用档位", action: nil, keyEquivalent: "")
             none.isEnabled = false
             submenu.addItem(none)
+        } else {
+            for row in rateRows {
+                submenu.addItem(makeItem(from: row, tabStops: Self.plainStops(for: rateRows)))
+            }
         }
 
         return submenu
     }
 
-    /// 子菜单里的一行：数值列 + 说明列。说明列为空时不做对齐。
+    /// 子菜单里的一行：数值列 + 说明列。
     private struct MenuRow {
         let leading: String
         let trailing: String
+        /// 两列之间是否插一个「·」。
+        let showsDivider: Bool
         let action: Selector?
         let object: Any?
         let isOn: Bool
     }
 
-    private func makeItem(from row: MenuRow, tabLocation: CGFloat?) -> NSMenuItem {
-        let title = row.trailing.isEmpty ? row.leading : row.leading + "\t" + row.trailing
-        let item = NSMenuItem(title: title, action: row.action, keyEquivalent: "")
+    private func makeItem(from row: MenuRow, tabStops: [CGFloat]) -> NSMenuItem {
+        let item = NSMenuItem(title: row.leading, action: row.action, keyEquivalent: "")
         item.target = row.action == nil ? nil : self
         item.representedObject = row.object
         item.state = row.isOn ? .on : .off
-        if let tabLocation, !row.trailing.isEmpty {
+        if !row.trailing.isEmpty, !tabStops.isEmpty {
             item.attributedTitle = Self.alignedTitle(leading: row.leading,
                                                      trailing: row.trailing,
-                                                     tabLocation: tabLocation)
+                                                     showsDivider: row.showsDivider,
+                                                     tabStops: tabStops)
         }
         return item
     }
 
-    /// 说明列的起始位置：取最宽的一项，末尾留 8pt 间隙。
+    /// 段落标题：「显示器」「分辨率」「刷新率」共用一种样式，不可点击。
     ///
-    /// 用菜单字体实测宽度，不写死像素值 —— 字号随系统偏好变化，写死会在
-    /// 「放大文字」或不同字体下错位。
-    private static func tabStop(for rows: [MenuRow]) -> CGFloat? {
-        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.menuFont(ofSize: 0)]
-        let widths = rows
-            .filter { !$0.trailing.isEmpty }
-            .map { ($0.leading as NSString).size(withAttributes: attributes).width }
-        guard let widest = widths.max() else { return nil }
-        return ceil(widest) + 8
+    /// 字号取菜单默认值，与小字号的说明行区分开；不显式设置前景色，
+    /// 由 `isEnabled = false` 交给 AppKit 置灰 —— 写字面色会让它在浅色与深色
+    /// 主题下与系统自带的禁用项颜色不一致。
+    private static func sectionHeader(_ title: String) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        item.isEnabled = false
+        item.attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: NSFont.menuFont(ofSize: 0),
+        ])
+        return item
+    }
+
+    private static var metricsAttributes: [NSAttributedString.Key: Any] {
+        [.font: NSFont.menuFont(ofSize: 0)]
+    }
+
+    /// 数值列与「·」之间的间隙。凭视觉调平，不做精确计算。
+    ///
+    /// 「·」的字形墨迹大约只有其步进宽度的 60%：`size(withAttributes:)` 报 6.2pt，
+    /// 屏幕上看得见的点落在正中间，两侧各留约 1.2pt 的空白。所以「·」右侧的
+    /// 视觉间距总是比数值那侧大，取值时要再减一截才看起来对称。
+    private static let dotGap: CGFloat = 3
+
+    /// 说明文字相对「·」的额外偏移。
+    ///
+    /// 必须是正数：`NSTextTab` 的落点要求严格递增，取负值会让第二个制表位小于
+    /// 第一个，系统转而把文字推到下一个默认制表位（实测跳到 90pt 之外）。
+    /// 实测 2pt 时两侧视觉间距约为 6.5pt 与 5pt，已经接近等宽。
+    private static let labelGap: CGFloat = 2
+
+    /// 两列之间只差一个空格的段（刷新率）：`[说明文字的位置]`。
+    private static let plainGap: CGFloat = 6
+
+    /// 带「·」的两列制表位：`[「·」的位置, 说明文字的位置]`。
+    ///
+    /// 「·」紧贴最宽的那个数值，作为整个数值列的右边界锚点；说明文字再从「·」
+    /// 后面另起一列。两段间隙各自独立，才能让「·」左右看起来一样宽。
+    /// 宽度全部用菜单字体实测，不写死像素值 —— 字号随系统偏好变化。
+    private static func dividerStops(for rows: [MenuRow]) -> [CGFloat] {
+        let widths = rows.filter { !$0.trailing.isEmpty && $0.showsDivider }
+            .map { ($0.leading as NSString).size(withAttributes: metricsAttributes).width }
+        guard let widest = widths.max() else { return [] }
+        let dot = ("·" as NSString).size(withAttributes: metricsAttributes).width
+        let anchor = ceil(widest) + dotGap
+        return [anchor, anchor + dot + labelGap]
+    }
+
+    /// 不带「·」的两列制表位，用于刷新率段（数值 + `Hz`）。
+    private static func plainStops(for rows: [MenuRow]) -> [CGFloat] {
+        let widths = rows.filter { !$0.trailing.isEmpty && !$0.showsDivider }
+            .map { ($0.leading as NSString).size(withAttributes: metricsAttributes).width }
+        guard let widest = widths.max() else { return [] }
+        return [ceil(widest) + plainGap]
     }
 
     /// 数值列 + 制表位 + 说明列。数值保持左对齐，只有说明列的起点统一。
@@ -257,12 +304,16 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
     /// 不设置前景色：菜单项置灰时由 AppKit 决定颜色，写死会让禁用项看不出禁用。
     private static func alignedTitle(leading: String,
                                      trailing: String,
-                                     tabLocation: CGFloat) -> NSAttributedString {
+                                     showsDivider: Bool,
+                                     tabStops: [CGFloat]) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
-        paragraph.tabStops = [NSTextTab(textAlignment: .left, location: tabLocation)]
-        paragraph.defaultTabInterval = tabLocation
+        paragraph.tabStops = tabStops.map { NSTextTab(textAlignment: .left, location: $0) }
+        paragraph.defaultTabInterval = tabStops.last ?? 0
+        let text = showsDivider
+            ? leading + "\t·\t" + trailing
+            : leading + "\t" + trailing
         return NSAttributedString(
-            string: leading + "\t" + trailing,
+            string: text,
             attributes: [
                 .font: NSFont.menuFont(ofSize: 0),
                 .paragraphStyle: paragraph,
@@ -313,8 +364,6 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
     private func refresh(_ summaries: [DisplaySummary]) {
         let running = summaries.filter { $0.state == .hidpi }
 
-        updateStatusRow(summaries)
-
         // 状态栏图标只要任一块屏 HiDPI 生效就带小圆点
         statusItem.button?.image = Self.statusImage(active: !running.isEmpty)
         statusItem.button?.toolTip = "HiDPI 2K — " + StatusRowText.tooltip(screens: statusScreens(summaries))
@@ -358,10 +407,6 @@ final class StatusBarController: NSObject, NSMenuDelegate, VirtualDisplayControl
                 hz: mode?.refreshRate ?? 0
             )
         }
-    }
-
-    private func updateStatusRow(_ summaries: [DisplaySummary]) {
-        statusRow.title = StatusRowText.summaryLine(screens: statusScreens(summaries))
     }
 
     /// 用户把某块屏切回原生后，这块屏以后再有故障可以重新弹提示。
