@@ -164,6 +164,7 @@ BREAKING CHANGE: 升级后首次启动会重新分配一次显示器 UUID，
 ├── tools/
 │   ├── colorsync-registry-purge.sh   # 开发期清理 ColorSync 设备注册表缓存
 │   └── native-hidpi-probe.swift      # 只读探测原生 HiDPI 档位（不建屏、不写文件）
+├── CLAUDE.md                        # Claude Code 适配入口，仅转发到 AGENTS.md
 └── README.md
 ```
 
