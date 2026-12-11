@@ -14,6 +14,7 @@ enum Preferences {
     private static let mainIdentityKey = "mainDisplayIdentity"
     private static let layoutOrderKey = "layoutOrder"
     private static let nativeSizePrefix = "nativeSize."
+    private static let nativeLogicalSizePrefix = "nativeLogicalSize."
 
     /// 偏好域。v0.1.0 起随应用改名改为 `local.hidpi2k`，旧域由迁移搬到新域。
     private static let domainName = "local.hidpi2k"
@@ -105,7 +106,7 @@ enum Preferences {
         let store = store
 
         for prefix in [enabledPrefix, refreshRatePrefix, nativeRefreshRatePrefix,
-                       namePrefix, nativeSizePrefix] {
+                       namePrefix, nativeSizePrefix, nativeLogicalSizePrefix] {
             guard let value = store.object(forKey: prefix + old) else { continue }
             if store.object(forKey: prefix + new) == nil {
                 store.set(value, forKey: prefix + new)
@@ -217,6 +218,23 @@ enum Preferences {
 
     static func setNativeSize(width: Int, height: Int, for identity: String) {
         store.set("\(width)x\(height)", forKey: nativeSizePrefix + identity)
+    }
+
+    /// 这块屏在系统原生档位上选定的逻辑尺寸（看起来像的尺寸）。
+    ///
+    /// 长睡眠唤醒后 WindowServer 会把面板退回原始分辨率，原生档位不会自动回来。
+    /// 只记「启用过 HiDPI」不够：用户可能选的是 2048 × 1152 而不是默认的 1920 × 1080，
+    /// 唤醒后要切回同一个尺寸。
+    static func nativeLogicalSize(for identity: String) -> (width: Int, height: Int)? {
+        let raw = store.string(forKey: nativeLogicalSizePrefix + identity) ?? ""
+        let parts = raw.split(separator: "x")
+        guard parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]),
+              w > 0, h > 0 else { return nil }
+        return (w, h)
+    }
+
+    static func setNativeLogicalSize(width: Int, height: Int, for identity: String) {
+        store.set("\(width)x\(height)", forKey: nativeLogicalSizePrefix + identity)
     }
 
     // MARK: - 旧版本遗留

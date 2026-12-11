@@ -274,9 +274,11 @@ enum NativeHiDPI {
 
     /// 切到原生 HiDPI 档位。
     ///
-    /// 与虚拟屏不同，原生模式是系统设置：App 退出后仍然生效，重启后由系统恢复，
-    /// 因此这里不需要任何偏好或恢复逻辑。用 `.forSession` 提交会在注销后失效，
-    /// 与用户在系统设置里改分辨率的预期不一致，所以提交为 `.permanently`。
+    /// 原生模式是系统设置：App 退出、重启都由系统保持，这里不做持久化。唯一的例外是
+    /// 长睡眠唤醒后系统会把面板退回原始分辨率，由控制器的唤醒补回流程按
+    /// `nativeLogicalSize` 再切一次，见 `VirtualDisplayController.restoreNativeHiDPI`。
+    /// 用 `.forSession` 提交会在注销后失效，与用户在系统设置里改分辨率的预期不一致，
+    /// 所以提交为 `.permanently`。
     @discardableResult
     static func apply(_ mode: Mode, to displayID: CGDirectDisplayID, refreshRate hz: Int? = nil) -> Bool {
         guard displayID != kCGNullDirectDisplay else { return false }

@@ -110,6 +110,16 @@ final class VirtualDisplayController: DisplayUnitHost {
     /// 锁屏 / 睡眠期间被搁置的状态切换，等解锁后再执行
     private var pendingStates: [String: DisplayState] = [:]
 
+    /// 进入睡眠或屏幕关闭时，哪些屏正跑在系统原生 HiDPI 上、逻辑尺寸是多少。
+    ///
+    /// 长睡眠唤醒后 WindowServer 会把面板退回原始分辨率（实测两块 1440p 面板
+    /// 都回到 2560 × 1440 1:1），原生档位是系统设置但不保证被沿用，需要自己补回。
+    /// 只补沉睡之前确实在 HiDPI 的屏：用户手工在系统设置里改成 1:1 的屏不该被抢回来。
+    private var nativeHiDPIAtSuspend: [String: (width: Int, height: Int)] = [:]
+
+    /// 唤醒后补原生档位的待执行任务，重复进入睡眠时取消
+    private var nativeRestoreWork: DispatchWorkItem?
+
     /// 等解锁的兜底轮询（防止漏掉解锁通知后一直不恢复）
     private var unlockWatch: DispatchWorkItem?
 
@@ -362,6 +372,9 @@ final class VirtualDisplayController: DisplayUnitHost {
                 syncObservation()
             }
             Preferences.setEnabled(true, for: target.identity)
+            Preferences.setNativeLogicalSize(width: Self.preferredNativeWidth,
+                                             height: Self.preferredNativeHeight,
+                                             for: target.identity)
             return true
         }
 
@@ -402,6 +415,9 @@ final class VirtualDisplayController: DisplayUnitHost {
         if swapped {
             Log.info("HiDPI 2K: %@ 使用系统 HiDPI %d × %d @ %d Hz",
                      target.name, Self.preferredNativeWidth, Self.preferredNativeHeight, hz)
+            Preferences.setNativeLogicalSize(width: Self.preferredNativeWidth,
+                                             height: Self.preferredNativeHeight,
+                                             for: target.identity)
             notifyUpdate()
             return true
         }
@@ -452,6 +468,7 @@ final class VirtualDisplayController: DisplayUnitHost {
                 self.notifyUpdate()
             }
             Preferences.setEnabled(true, for: identity)
+            Preferences.setNativeLogicalSize(width: width, height: height, for: identity)
             notifyUpdate()
             return
         }
@@ -462,6 +479,8 @@ final class VirtualDisplayController: DisplayUnitHost {
                                                                  target: (width, height)),
                           to: target.displayID)
         Preferences.setEnabled(true, for: identity)
+        // 记下用户选的这一档，唤醒后补回同一个尺寸而不是默认的 1920 × 1080
+        Preferences.setNativeLogicalSize(width: width, height: height, for: identity)
         notifyUpdate()
     }
 
@@ -1051,9 +1070,13 @@ final class VirtualDisplayController: DisplayUnitHost {
         // 不能沿用面板原始分辨率那一组：S2721DGF 的 2560 × 1440 有 90 Hz，
         // 1080p HiDPI 没有，按面板上限列会给出一按就降级的选项。
         if let native = nativeCapability(of: displayID), native.isNativeAvailable {
+            // 还没切到原生 HiDPI 时，按记住的目标尺寸那一组列档位；没记过才用默认尺寸。
+            let targetSize = Preferences.nativeLogicalSize(for: identity)
+                ?? (Self.preferredNativeWidth, Self.preferredNativeHeight)
             let declared = native.isHiDPIActive
                 ? native.currentRefreshRates
-                : (native.modes.first { $0.width == Self.preferredNativeWidth }?.refreshRates ?? [])
+                : (native.modes.first { $0.width == targetSize.0 && $0.height == targetSize.1 }?
+                    .refreshRates ?? [])
             let matched = RefreshRates.selectable.filter { hz in
                 declared.contains { abs(Double($0) - hz) < 1 }
             }
@@ -1081,9 +1104,12 @@ final class VirtualDisplayController: DisplayUnitHost {
         }
 
         watch(NSWorkspace.willSleepNotification, "系统睡眠") { [weak self] in
+            // 睡眠之前记下谁在原生 HiDPI 上：唤醒后系统可能已经把它退回原始分辨率
+            self?.captureNativeHiDPIState()
             self?.suspendReason("系统睡眠")
         }
         watch(NSWorkspace.screensDidSleepNotification, "屏幕关闭") { [weak self] in
+            self?.captureNativeHiDPIState()
             self?.suspendReason("屏幕关闭")
         }
         watch(NSWorkspace.didWakeNotification, "系统唤醒") { [weak self] in
@@ -1144,10 +1170,29 @@ final class VirtualDisplayController: DisplayUnitHost {
         systemObservers.removeAll()
     }
 
+    /// 记下进入睡眠 / 屏幕休眠时跑在系统原生 HiDPI 上的屏与它们的逻辑尺寸。
+    private func captureNativeHiDPIState() {
+        var snapshot: [String: (width: Int, height: Int)] = [:]
+        var names: [String] = []
+        for target in physicalDisplays() {
+            guard units[target.identity] == nil,
+                  let capability = nativeCapability(of: target.displayID),
+                  capability.isHiDPIActive else { continue }
+            snapshot[target.identity] = (capability.currentWidth, capability.currentHeight)
+            names.append("\(target.name) \(capability.currentWidth) × \(capability.currentHeight)")
+        }
+        nativeHiDPIAtSuspend = snapshot
+        if !snapshot.isEmpty {
+            Log.info("HiDPI 2K: 睡眠前记下原生 HiDPI 状态（%@）", names.joined(separator: "、"))
+        }
+    }
+
     /// 进入暂停：取消排队的探活，之后一切修复动作都被 gate 挡住。
     private func suspendReason(_ reason: String) {
         pendingCheck?.cancel()
         pendingCheck = nil
+        nativeRestoreWork?.cancel()
+        nativeRestoreWork = nil
         unlockWatch?.cancel()
         unlockWatch = nil
         gate.settleUntil = nil
@@ -1185,6 +1230,10 @@ final class VirtualDisplayController: DisplayUnitHost {
         // 锁屏期间被搁置的切换，现在补上
         flushPendingStates()
 
+        // 原生档位走的是系统设置，但长睡眠唤醒后系统会退回原始分辨率，
+        // 这里按睡前的快照补回来。虚拟屏路径由探活自动重建，不经过这里。
+        scheduleNativeHiDPIRestore()
+
         guard state == .hidpi else { return }
 
         syncObservation()
@@ -1217,6 +1266,97 @@ final class VirtualDisplayController: DisplayUnitHost {
             guard let self, self.state == .hidpi, !self.gate.isSuspended else { return }
             self.scheduleProbe()
         }
+    }
+
+    /// 等静默期过后，把睡眠前处于原生 HiDPI 的屏补回原档位。
+    ///
+    /// 唤醒时系统连续发出多条通知，这里只排一次，重复的唤醒通知会取消上一条。
+    private func scheduleNativeHiDPIRestore() {
+        nativeRestoreWork?.cancel()
+        nativeRestoreWork = nil
+        guard !nativeHiDPIAtSuspend.isEmpty else { return }
+
+        let work = DispatchWorkItem { [weak self] in
+            self?.restoreNativeHiDPI(attempt: 0)
+        }
+        nativeRestoreWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.wakeSettleWindow, execute: work)
+    }
+
+    /// 逐块屏确认是否还在原生的目标档位上，不在就切回去。
+    ///
+    /// 已经处于目标尺寸的屏直接跳过：短睡眠唤醒时系统自己恢复了配置，这里不能再动一次，
+    /// 每次切模式都会黑一下。切不动的屏按 3 秒、6 秒重试，唤醒初期 WindowServer
+    /// 还在重建配置，第一次提交常常返回成功但不生效。
+    private func restoreNativeHiDPI(attempt: Int) {
+        guard !nativeHiDPIAtSuspend.isEmpty else { return }
+        guard gate.allowsAction else {
+            // 静默期没走完，或屏幕又锁上了：等解锁流程重新排，不在这里空转
+            return
+        }
+
+        var failed: [String] = []
+        for (identity, size) in nativeHiDPIAtSuspend {
+            // 跑虚拟屏的屏由单元自愈负责，不走原生档位
+            if units[identity]?.state == .hidpi {
+                nativeHiDPIAtSuspend.removeValue(forKey: identity)
+                continue
+            }
+            guard let target = physicalDisplay(for: identity) else { continue }
+            guard let capability = nativeCapability(of: target.displayID) else {
+                // 屏还没醒、还在镜像、或模式表读不到：留到下一轮
+                failed.append(identity)
+                continue
+            }
+            if capability.currentIsHiDPI,
+               capability.currentWidth == size.width,
+               capability.currentHeight == size.height {
+                nativeHiDPIAtSuspend.removeValue(forKey: identity)
+                continue
+            }
+
+            // 唤醒后模式表可能变了（面板能力集被系统重读过），原尺寸不一定还在。
+            // 不在时退回默认的 1920 × 1080，再不行取这块屏最大的一档，保证回到 HiDPI。
+            let wanted: (width: Int, height: Int)
+            if capability.modes.contains(where: { $0.width == size.width && $0.height == size.height }) {
+                wanted = size
+            } else if let standard = capability.modes.first(where: {
+                $0.width == Self.preferredNativeWidth && $0.height == Self.preferredNativeHeight
+            }) {
+                wanted = (standard.width, standard.height)
+            } else if let largest = capability.modes.first {
+                wanted = (largest.width, largest.height)
+            } else {
+                wanted = size
+            }
+
+            let hz = preferredNativeRefreshRate(for: target.displayID, identity: identity,
+                                               capability: capability, target: wanted)
+            if NativeHiDPI.apply(width: wanted.width, height: wanted.height,
+                                 refreshRate: hz, to: target.displayID) {
+                Log.info("HiDPI 2K: 唤醒后 %@ 回到系统 HiDPI %d × %d @ %d Hz",
+                         target.name, wanted.width, wanted.height, hz)
+                Preferences.setNativeLogicalSize(width: wanted.width, height: wanted.height,
+                                                 for: identity)
+                Preferences.setEnabled(true, for: identity)
+                nativeHiDPIAtSuspend.removeValue(forKey: identity)
+                notifyUpdate()
+            } else {
+                failed.append(identity)
+            }
+        }
+
+        guard !failed.isEmpty else { return }
+        guard attempt < 2 else {
+            Log.info("HiDPI 2K: 唤醒后有 %d 块屏未能回到原生 HiDPI，留待菜单与下次唤醒处理",
+                     failed.count)
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            self?.restoreNativeHiDPI(attempt: attempt + 1)
+        }
+        nativeRestoreWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(3 * (attempt + 1)), execute: work)
     }
 
     /// 执行睡眠 / 锁屏期间被搁置的切换
