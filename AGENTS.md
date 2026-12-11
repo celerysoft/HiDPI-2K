@@ -161,11 +161,9 @@ BREAKING CHANGE: 升级后首次启动会重新分配一次显示器 UUID，
 │   └── Resources/
 │       ├── help.html                # 说明页，面向软件使用者
 │       └── AppIcon.icns
-├── src/hidpi4k.m                    # CLI 版守护进程，已废弃，仅留档
 ├── tools/
 │   ├── colorsync-registry-purge.sh   # 开发期清理 ColorSync 设备注册表缓存
 │   └── native-hidpi-probe.swift      # 只读探测原生 HiDPI 档位（不建屏、不写文件）
-├── install.sh / uninstall.sh        # CLI 版安装卸载脚本，install.sh 已废弃
 └── README.md
 ```
 
